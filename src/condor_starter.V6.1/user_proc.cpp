@@ -420,7 +420,8 @@ static int open_stdFile_win32(const char * file, int flags, bool inheritable, DW
 	// c-runtime is tell it to call seek before every write, but you *can't* seek an append-only file...
 	DWORD access_mode = GENERIC_READ;
 	if (flags & _O_APPEND) {
-		access_mode = FILE_APPEND_DATA; // append but not GENERIC_WRITE !!
+		// PROBE FIX: append-only, but keep the other write rights (attributes, EA, READ_CONTROL, SYNCHRONIZE)
+		access_mode = FILE_GENERIC_WRITE & ~FILE_WRITE_DATA;
 	} else if (flags & _O_RDWR) {
 		access_mode = GENERIC_READ | GENERIC_WRITE;
 	} else if (flags & _O_WRONLY) {
