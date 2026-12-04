@@ -26,7 +26,7 @@ jobs:
         shell: pwsh
         run: |
           $os = (Get-CimInstance Win32_OperatingSystem)
-          $perl = (perl -e 'print "$^V $^O ", (join " ", map { "$_=$Config::Config{$_}" } qw(archname cc libc)), " path=$^X"' -MConfig)
+          $perl = (perl -MConfig -e 'print qq{$^V $^O arch=$Config{archname} cc=$Config{cc} path=$^X}')
           $vols = (Get-Volume | ? DriveLetter | % { "$($_.DriveLetter):$($_.FileSystemType)" }) -join ","
           $filters = ((fltmc filters 2>&1) | Select-Object -Skip 3 | % { ($_ -split '\s+')[0] } | ? { $_ }) -join ","
           $who = whoami
