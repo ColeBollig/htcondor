@@ -7991,6 +7991,23 @@ int DaemonCore::Create_Process(
 		
 	//runtime = dc_stats.AddRuntimeSample("DCCreate_Process000", IF_VERBOSEPUB, runtime);
 
+	{ // STDDIAG (throwaway): what the child is about to get
+		typedef struct { ULONG Attributes; ACCESS_MASK GrantedAccess; ULONG HandleCount; ULONG PointerCount; ULONG Reserved[10]; } OBI;
+		typedef LONG (WINAPI *NtQueryObject_t)(HANDLE, int, PVOID, ULONG, PULONG);
+		static NtQueryObject_t ntqo = (NtQueryObject_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+		HANDLE hs[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
+		for (int ii = 0; ii < 3; ++ii) {
+			OBI obi; memset(&obi, 0, sizeof(obi));
+			LONG st = (ntqo && hs[ii]) ? ntqo(hs[ii], 0, &obi, sizeof(obi), NULL) : -1;
+			DWORD hinfo = 0; GetHandleInformation(hs[ii], &hinfo);
+			dprintf(D_ALWAYS, "STDDIAG dc: std%d h=%p ntq=0x%lx granted=0x%lx hinfo=0x%lx type=%lu\n",
+				ii, hs[ii], (unsigned long)st, (unsigned long)obi.GrantedAccess, (unsigned long)hinfo, (unsigned long)GetFileType(hs[ii]));
+		}
+		dprintf(D_ALWAYS, "STDDIAG dc: si.dwFlags=0x%lx create_flags=0x%lx inherit=%d priv=%d can_switch=%d exe=%s args=%s\n",
+			(unsigned long)si.dwFlags, (unsigned long)create_process_flags, (int)inherit_handles, (int)priv, (int)can_switch_ids(),
+			executable, strArgs.c_str());
+	}
+
    	if ( priv != PRIV_USER_FINAL || !can_switch_ids() ) {
 		cp_result = ::CreateProcess(bIs16Bit ? NULL : executable,(char*)strArgs.c_str(),NULL,
 			NULL,inherit_handles, create_process_flags,newenv,cwdBackup,&si,&piProcess);
