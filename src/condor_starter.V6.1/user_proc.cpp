@@ -529,8 +529,13 @@ UserProc::openStdFile( std_file_type type,
 	int flags = O_RDONLY | O_LARGEFILE; // LARGEFILE is a noop on windows
 	if (is_output) { flags = outputOpenFlags(); }
 	if (filename == NULL_FILE) { flags &= ~_O_TRUNC; } // can't truncate NUL
-	const bool Inheritable = true; // inheritable by child processes
-	fd = open_stdFile_win32(filename.c_str(), flags, Inheritable, open_err);
+	// PROBE: bypass open_stdFile_win32 and use the pre-task-packing c-runtime open
+	(void)open_stdFile_win32; // keep the now-unused static from warning
+	fd = safe_open_wrapper_follow(filename.c_str(), flags, 0666);
+	if (fd < 0 && is_output) {
+		fd = safe_open_wrapper_follow(filename.c_str(), flags & ~O_TRUNC, 0666);
+	}
+	if (fd < 0) { open_err = GetLastError(); if ( ! open_err) open_err = ERROR_INVALID_FUNCTION; }
 #else // ! WIN32
 	if( is_output ) {
 		int flags = outputOpenFlags();
