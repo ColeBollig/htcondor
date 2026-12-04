@@ -73,10 +73,6 @@ Machine ClassAd Attributes
     machine has the ability to hibernate, then this boolean ClassAd
     attribute will be ``True``. By default, it is ``False``.
 
-:classad-attribute-def:`CgroupEnforced`
-    If a job is running inside a per-job cgroup, this boolean attribute
-    is ``True``.
-
 :classad-attribute-def:`ClaimEndTime`
     The time at which the slot will leave the ``Claimed`` state.
     Currently, this only applies to partitionable slots.
@@ -234,6 +230,15 @@ Machine ClassAd Attributes
     uniformly-mounted, networked file systems usually via NFS or AFS.
     This is useful for Vanilla universe jobs which require remote file
     access.
+
+:classad-attribute-def:`GPUs`
+    The number of GPUs in this slot. For a partitionable slot, it is
+    the remaining number of GPUs in the partitionable slot. Only present
+    on machines configured with GPU resources.
+
+:classad-attribute-def:`HasCgroup`
+    A boolean attribute that is ``True`` if jobs run on this slot will
+    be placed in a per-job cgroup, and ``Undefined`` otherwise.
 
 :classad-attribute-def:`HasContainer`
     A boolean value set to ``True`` if the machine is capable of
@@ -997,8 +1002,8 @@ Machine ClassAd Attributes
     An string providing a brief general reason that the slot is broken.
     This attribute will only exist in broken slots and should never be empty.
     Slots that have a ``SlotBrokenReason`` attribute will always advertise
-    0 as the quantity of ad-attr:`Cpus`, ad-attr:`Memory`, ad-attr:`GPUs`
-    and other custom resources, and will override the slot ad-attr:``Requirements``
+    0 as the quantity of :ad-attr:`Cpus`, :ad-attr:`Memory`, :ad-attr:`GPUs`
+    and other custom resources, and will override the slot :ad-attr:`Requirements[type=Machine]`
     with the broken reason string to prevent jobs from matching the slot.
 
 :classad-attribute-def:`SlotID`
@@ -1532,6 +1537,10 @@ substituted with the *prefix string* assigned for the GPU.
 :classad-attribute-def:`<name>Rocm`
     For AMD devices, the integer major version of the HIP (ROCm) library
     used to discover the GPU.
+
+:classad-attribute-def:`<name>Vendor`
+    For CUDA and HIP devices, a string naming the manufacturer of the
+    GPU, either ``"NVIDIA"`` or ``"AMD"``.
 
 :classad-attribute-def:`DeviceGPUsAverageUsage`
     The number of seconds executed by GPUs assigned to this slot,

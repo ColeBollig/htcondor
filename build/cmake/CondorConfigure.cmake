@@ -23,14 +23,14 @@ if("${OS_NAME}" MATCHES "^WIN")
 	set(WINDOWS ON)
 
 	# The following is necessary for sdk/ddk version to compile against.
-	# lowest common denominator is Windows 7.
-	add_definitions(-D_WIN32_WINNT=_WIN32_WINNT_WIN7)
-	add_definitions(-DWINVER=_WIN32_WINNT_WIN7)
+	# lowest common denominator is Windows 10 1607.
+	add_definitions(-D_WIN32_WINNT=_WIN32_WINNT_WIN10)
+	add_definitions(-DWINVER=_WIN32_WINNT_WIN10)
+	add_definitions(-DNTDDI_VERSION=NTDDI_WIN10_RS1)
 
 	# Turn on coroutine support
 	add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/await:strict>)
 
-	add_definitions(-DNTDDI_VERSION=NTDDI_WIN7)
 	add_definitions(-D_CRT_SECURE_NO_WARNINGS)
 
 	set(CMD_TERM \r\n)
@@ -659,6 +659,17 @@ if (NOT EXTERNALS_SOURCE_URL)
    set (EXTERNALS_SOURCE_URL "https://htcss-downloads.chtc.wisc.edu/externals")
 endif()
 
+# cmake 3.24+ warns (CMP0135) about any URL download that does not
+# say whether extracted files keep the archive's timestamps.  Add
+# ${CONDOR_DOWNLOAD_EXTRACT_TIMESTAMP} to every ExternalProject_Add and
+# FetchContent_Declare that uses URL.  Older cmake does not know the
+# keyword, so it expands to nothing there.  FALSE (extraction time)
+# is safe even for the autoconf externals (munge, voms), because they
+# use AM_MAINTAINER_MODE, which disables the autotools rebuild rules.
+if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+	set (CONDOR_DOWNLOAD_EXTRACT_TIMESTAMP DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
+endif()
+
 option(CACHED_EXTERNALS "enable/disable cached externals" OFF)
 set (EXTERNAL_STAGE $ENV{CONDOR_BLD_EXTERNAL_STAGE})
 if (NOT EXTERNAL_STAGE)
@@ -798,7 +809,7 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR}/src/classad)
 include_directories(${CONDOR_SOURCE_DIR}/src/classad)
 include_directories(${CONDOR_SOURCE_DIR}/src/safefile)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/src/safefile)
-include_directories(${CONDOR_SOURCE_DIR}/src/vendor/jwt-cpp/include)
+include_directories(SYSTEM ${CONDOR_SOURCE_DIR}/src/vendor/jwt-cpp/include)
 # set these so contrib modules can add to their include path without being reliant on specific directory names.
 set (CONDOR_MASTER_SRC_DIR ${CONDOR_SOURCE_DIR}/src/condor_master.V6)
 set (CONDOR_COLLECTOR_SRC_DIR ${CONDOR_SOURCE_DIR}/src/condor_collector.V6)
@@ -847,13 +858,6 @@ message(STATUS "----- Begin compiler options/flags check -----")
 
 if (CONDOR_C_FLAGS)
 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${CONDOR_C_FLAGS}")
-endif()
-
-if (OPENMP_FOUND)
-	add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${OpenMP_CXX_FLAGS}>)
-	add_compile_options($<$<COMPILE_LANGUAGE:C>:${OpenMP_C_FLAGS}>)
-	set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OpenMP_CXX_FLAGS}")
-	set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${OpenMP_CXX_FLAGS}")
 endif()
 
 if(MSVC)

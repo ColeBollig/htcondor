@@ -897,18 +897,41 @@ Scheduler::JobCanFlock(classad::ClassAd &job_ad, const char *pool) {
 	return false;
 }
 
+// The submitter that negotiates for an OCU's claim: the one named in the
+// OCU, or else the one the owner's jobs would use (see count_a_job).
+std::string
+Scheduler::ocu_submitter_name(const OwnerInfo & owner, const OCU & ocu) const
+{
+	std::string submitter;
+	if (ocu.ad.LookupString(ATTR_SUBMITTER, submitter) && ! submitter.empty()) {
+		return submitter;
+	}
+	std::string real_owner = owner.Name();
+	auto last_at = real_owner.find_last_of('@');
+	if (last_at != std::string::npos) { real_owner.erase(last_at); }
+	std::string alias;
+	ocu.ad.LookupString(ATTR_ACCOUNTING_GROUP, alias);
+	if ( ! alias.empty() && (alias != real_owner)) {
+		if (user_is_the_new_owner) { alias += std::string("@") + AccountingDomain; }
+		return alias;
+	}
+	return real_owner;
+}
+
 // Brute force search.  Will improve performance later if needed.
 OCU *
-Scheduler::getOCU(int ocu_id) {
-		for (const auto &[_, oi]: OwnersInfo) {
-			for (auto &ocu: oi->ocus) {
-				if (ocu.ocu_id == ocu_id) {
-					return &ocu;
-				}
+Scheduler::getOCU(int ocu_id, OwnerInfo ** owner) {
+	if (owner) { *owner = nullptr; }
+	for (const auto &[_, oi]: OwnersInfo) {
+		for (auto &ocu: oi->ocus) {
+			if (ocu.ocu_id == ocu_id) {
+				if (owner) { *owner = oi; }
+				return &ocu;
 			}
 		}
-		return nullptr;
 	}
+	return nullptr;
+}
 
 // Look up the slot bundle defined by a job cluster, if that cluster is one.
 BundleRequest *
@@ -1958,6 +1981,31 @@ Scheduler::count_jobs()
 					jobs_on_borrowed_claims[SubDat->Name()].emplace_back(rec->jid);
 				}
 			}
+		}
+	}
+
+	// An OCU needs its owner's submitter to negotiate for its claim even
+	// when the owner has no jobs in the queue -- for instance, right after
+	// a schedd restart, when the claim is gone and the submitter would
+	// otherwise not exist.  Count each OCU as a hit on its owner and on
+	// its submitter.
+	for (auto & [name, owni] : OwnersInfo) {
+		for (const OCU & ocu : owni->ocus) {
+			std::string submitter = ocu_submitter_name(*owni, ocu);
+			if (submitter.empty()) {
+				// Shouldn't happen, but if it does this OCU will never be
+				// negotiated for, so say so loudly.
+				dprintf(D_ERROR, "OCU %d of owner '%s' has no submitter name; it cannot be negotiated for\n",
+					ocu.ocu_id, owni->Name());
+				continue;
+			}
+			// insert_submitter() finds or creates the record; it never returns null.
+			SubmitterData * SubDat = insert_submitter(submitter.c_str());
+			SubDat->owners.insert(owni->Name());
+			SubDat->num.Hits += 1;
+			SubDat->LastHitTime = current_time;
+			owni->num.Hits += 1;
+			owni->LastHitTime = current_time;
 		}
 	}
 
@@ -3347,12 +3395,15 @@ Scheduler::act_on_ocu_remove(const ClassAd &request) {
 			int ocu_id = 0;
 			ocu.ad.LookupInteger(ATTR_OCU_ID, ocu_id);
 			if (ocu_id == ocu_id_to_remove) {
-				result = oi->removeOCU(request);
-				break;
+				// removeOCU erases from the list we are iterating, so
+				// return its result right away.
+				return oi->removeOCU(request);
 			}
 		}
 	}
-	result.Assign(ATTR_RESULT, 0);
+	result.Assign(ATTR_RESULT, -1);
+	result.Assign(ATTR_OCU_ID, ocu_id_to_remove);
+	result.Assign(ATTR_ERROR_STRING, "No OCU with id " + std::to_string(ocu_id_to_remove));
 	return result;
 }
 
@@ -3579,31 +3630,31 @@ struct QueryJobAdsContinuation : Service {
 	std::string my_name;
 	ClassAd analysisAd;
 	JobQueueLogType::filter_iterator it;
-	int match_limit;
-	int match_count;
-	bool summary_only;
-	bool unfinished_eom;
-	bool registered_socket;
-	bool send_server_time;
+	int match_limit{-1};
+	int match_count{0};
+	bool summary_only{false};
+	bool unfinished_eom{false};
+	bool registered_socket{false};
+	bool send_server_time{false};
 	bool for_analysis{false};
+	bool cluster_before_proc{false};
 
-	QueryJobAdsContinuation(classad_shared_ptr<classad::ExprTree> requirements_, int limit, int timeslice_ms=0, int iter_opts=0, bool server_time=true, bool for_anal=false);
+	QueryJobAdsContinuation(classad_shared_ptr<classad::ExprTree> requirements_, int limit, int iter_opts=0, bool server_time=true, bool for_anal=false);
 	int finish(Stream *);
 	// add job analysis to the analysisAd that will be sent with the query summary
 	void analyze_job(JobQueueJob * job);
 };
 
-QueryJobAdsContinuation::QueryJobAdsContinuation(classad_shared_ptr<classad::ExprTree> requirements_, int limit, int timeslice_ms, int iter_opts, bool server_time, bool for_anal)
+QueryJobAdsContinuation::QueryJobAdsContinuation(classad_shared_ptr<classad::ExprTree> requirements_, int limit, int iter_opts, bool server_time, bool for_anal)
 	: requirements(requirements_),
-	  it(GetJobQueueIterator(*requirements, timeslice_ms)),
+	  it(GetJobQueueIterator(*requirements)),
 	  match_limit(limit),
-	  match_count(0),
-	  summary_only(false),
-	  unfinished_eom(false),
-	  registered_socket(false),
 	  send_server_time(server_time),
 	  for_analysis(for_anal)
 {
+	if (iter_opts & JOB_QUEUE_ITERATOR_OPT_CLUSTER_BEFORE_PROC) {
+		cluster_before_proc = true;
+	}
 	it.set_options(iter_opts);
 	my_job_counts.clear_counters();
 }
@@ -3913,7 +3964,7 @@ int Scheduler::command_query_job_ads(int cmd, Stream* stream)
 	}
 
 	int iter_options = 0;
-	bool include_cluster = false, include_jobsets = false, no_proc_ads = false;
+	bool include_cluster = false, include_jobsets = false, no_proc_ads = false, cluster_before_proc = false;
 	if (queryAd.EvaluateAttrBool(ATTR_QUERY_Q_INCLUDE_CLUSTER_AD, include_cluster) && include_cluster) {
 		iter_options |= JOB_QUEUE_ITERATOR_OPT_INCLUDE_CLUSTERS;
 	}
@@ -3923,6 +3974,12 @@ int Scheduler::command_query_job_ads(int cmd, Stream* stream)
 	if (queryAd.EvaluateAttrBool(ATTR_QUERY_Q_NO_PROC_ADS, no_proc_ads) && no_proc_ads) {
 		iter_options |= JOB_QUEUE_ITERATOR_OPT_NO_PROC_ADS;
 	}
+	if (queryAd.EvaluateAttrBool(ATTR_QUERY_Q_CLUSTER_BEFORE_PROC_ADS, cluster_before_proc) && cluster_before_proc) {
+		iter_options |= JOB_QUEUE_ITERATOR_OPT_CLUSTER_BEFORE_PROC;
+		// tell the filter iterator to return cluster ads only, we will iterate the proc ads off the cluster ads
+		iter_options |= JOB_QUEUE_ITERATOR_OPT_INCLUDE_CLUSTERS;
+	}
+
 	std::string ids;
 	if (queryAd.LookupString(ATTR_QUERY_Q_IDS, ids) && ! ids.empty()) {
 		// TODO: add a ID based QueryJobAdsContinuation instead of the current JobQueue iteration based
@@ -3933,7 +3990,7 @@ int Scheduler::command_query_job_ads(int cmd, Stream* stream)
 	}
 
 	QueryJobAdsContinuation *continuation = new QueryJobAdsContinuation(
-		requirements_ptr, resultLimit, 1000, iter_options, send_server_time, query_for_analysis);
+		requirements_ptr, resultLimit, iter_options, send_server_time, query_for_analysis);
 	int proj_err = mergeProjectionFromQueryAd(queryAd, ATTR_PROJECTION, continuation->projection, true);
 	if (proj_err < 0) {
 		delete continuation;
@@ -4435,11 +4492,15 @@ count_a_job(JobQueueBase* ad, const JOB_ID_KEY& /*jid*/, void*)
 	// Update OCU job counters
 	bool OCUWantedJob = false;
 	job->LookupBool("OCUWanted", OCUWantedJob);
-	if (OCUWantedJob) {
+	// Only idle and running jobs want an OCU claim: a held (or removed,
+	// or completed) job can't use one, so it must not cause borrowers to
+	// be evicted from the OCU.
+	const bool ocu_job_running = (status == RUNNING || status == TRANSFERRING_OUTPUT);
+	if (OCUWantedJob && (status == IDLE || ocu_job_running)) {
 		SubData->num.OCUWantedJobs += 1;
 	}
 
-	if (OCUWantedJob && (status == RUNNING || status == TRANSFERRING_OUTPUT)) {
+	if (OCUWantedJob && ocu_job_running) {
 		SubData->num.OCURunningJobs += 1;
 	}
 
@@ -5818,98 +5879,6 @@ Scheduler::PeriodicExprHandler( int /* timerID */ )
 }
 
 
-/** Last chance to prep a job before it (potentially) starts
-
-This is a last chance to do any final work before starting a
-job handler (starting condor_shadow, handing off to condor_gridmanager,
-etc).  May block for a long time, so you'll probably want to do this is
-a thread.
-
-What do we do here?  At the moment if the job has a "sandbox" directory
-("condor_submit -s" or Condor-C) we chown it from
-condor to the user.  In the future we might allocate a dynamic account here.
-*/
-int
-aboutToSpawnJobHandler( int cluster, int proc, void* )
-{
-	if( isTransferShadowProcID( proc ) ) { return TRUE; }
-
-	ASSERT(cluster > 0);
-	ASSERT(proc >= 0);
-
-	ClassAd * job_ad = GetJobAd( cluster, proc );
-	ASSERT( job_ad ); // No job ad?
-	if( ! SpooledJobFiles::jobRequiresSpoolDirectory(job_ad) ) {
-			// nothing more to do...
-		FreeJobAd( job_ad );
-		return TRUE;
-	}
-
-	SpooledJobFiles::createJobSpoolDirectory(job_ad,PRIV_USER);
-
-	FreeJobAd(job_ad);
-
-	return TRUE;
-}
-
-
-int
-aboutToSpawnJobHandlerDone( int cluster, int proc, 
-							void* shadow_record, int )
-{
-	shadow_rec* srec = (shadow_rec*)shadow_record;
-	dprintf( D_FULLDEBUG, 
-			 "aboutToSpawnJobHandler() completed for job %d.%d%s\n",
-			 cluster, proc, 
-			 srec ? ", attempting to spawn job handler" : "" );
-
-		// just to be safe, check one more time to make sure the job
-		// is still runnable.
-	int status;
-	if( ! scheduler.isStillRunnable(cluster, proc, status) ) {
-		if( status != -1 ) {
-			PROC_ID job_id;
-			job_id.cluster = cluster;
-			job_id.proc = proc;
-			mark_job_stopped( job_id );
-		}
-		if( srec ) {
-			scheduler.delete_shadow_rec(srec);
-		}
-		return FALSE;
-	}
-
-	if( srec && srec->recycle_shadow_stream ) {
-		scheduler.finishRecycleShadow( srec );
-		return TRUE;
-	}
-
-	return (int)scheduler.spawnJobHandler( cluster, proc, srec );
-}
-
-
-// Returns true if srec is still valid after the call, false if it was deleted.
-// In the synchronous (non-threaded) case aboutToSpawnJobHandlerDone() runs
-// inline and may delete srec -- when the job is no longer runnable, or when
-// spawnJobHandler() finds no match -- and it returns 0 exactly in those cases.
-// Callers that reuse srec after this call (notably the MPI/parallel per-proc
-// loop, where the whole cluster shares the procid-0 srec) must stop touching
-// srec once this returns false.  In the threaded case any deletion is deferred
-// to the reaper, so srec is still valid when this returns.
-bool
-callAboutToSpawnJobHandler( int cluster, int proc, shadow_rec* srec )
-{
-	// braces from vestigial if ! jobPrepNeedsThread
-	{
-		dprintf( D_FULLDEBUG, "Job prep for %d.%d will not block, "
-				 "calling aboutToSpawnJobHandler() directly\n",
-				 cluster, proc );
-		aboutToSpawnJobHandler( cluster, proc, srec );
-		return aboutToSpawnJobHandlerDone( cluster, proc, srec, 0 ) != 0;
-	}
-}
-
-
 bool
 Scheduler::spawnJobHandler( int cluster, int proc, shadow_rec* srec )
 {
@@ -6085,32 +6054,6 @@ jobIsFinished( int cluster, int proc, void* )
 	// Remove related Jobs
 	removeOtherJobs(cluster, proc);
 
-
-		/*
-		  make sure we can switch uids.  if not, there's nothing to
-		  do, so we should exit right away.
-		*/
-	if( ! can_switch_ids() ) {
-		return 0;
-	}
-
-#ifndef WIN32
-
-	if( SpooledJobFiles::jobRequiresSpoolDirectory(job_ad) ) {
-		SpooledJobFiles::chownSpoolDirectoryToCondor(job_ad);
-	}
-
-#else	/* WIN32 */
-
-// #    error "directory chowning on Win32.  Do we need it?"
-
-#endif
-
-	// release dynamic accounts here
-
-	FreeJobAd( job_ad );
-	job_ad = NULL;
-
 	return 0;
 }
 
@@ -6244,6 +6187,24 @@ Scheduler::WriteAbortToUserLog(const JobQueueJob* job)
 	if( GetAttributeInt(job->jid.cluster, job->jid.proc,
 	                    ATTR_JOB_ABORT_EVENT_LOGGED, &abort_logged) >= 0 &&
 	    abort_logged ) {
+		return true;
+	}
+
+		// A job that got as far as COMPLETED already has its terminate event
+		// in the user log: the schedd only moves a job there once it has
+		// reaped the shadow, and the shadow writes that event before it
+		// exits.  Removing such a job (a leave_in_queue job the user is
+		// cleaning up, or one the schedd has not destroyed yet when a tool
+		// reacting to the terminate event condor_rm's it) is fine, but giving
+		// it a second terminal event is not -- it confuses any user log
+		// consumer that expects one per proc.  Remove it quietly instead.
+	int last_status = 0;
+	if( GetAttributeInt(job->jid.cluster, job->jid.proc,
+	                    ATTR_LAST_JOB_STATUS, &last_status) >= 0 &&
+	    last_status == COMPLETED ) {
+		dprintf( D_FULLDEBUG, "Job %d.%d was removed after it completed; "
+		         "not writing an abort event over its terminate event\n",
+		         job->jid.cluster, job->jid.proc );
 		return true;
 	}
 
@@ -6867,9 +6828,7 @@ Scheduler::generalJobFilesWorkerThread(void *arg, Stream* s)
 
 	priv_state xfer_priv = PRIV_UNKNOWN;
 #if !defined(WIN32)
-	if ( param_boolean( "CHOWN_JOB_SPOOL_FILES", false ) == false ) {
-		xfer_priv = PRIV_USER;
-	}
+	xfer_priv = PRIV_USER;
 #endif
 
 	JobAdsArrayLen = jobs->size();
@@ -6909,25 +6868,14 @@ Scheduler::generalJobFilesWorkerThread(void *arg, Stream* s)
 		dPrintAd(D_JOB, *ad);
 
 #if !defined(WIN32)
-		if ( xfer_priv == PRIV_USER ) {
-			// JEF Can we assume directory has proper ownership?
-			// If sending the output sandbox, first ensure that it's owned
-			// by the user, in case we were using the old chowning behavior
-			// when the job completed.
-			if ( (mode == TRANSFER_DATA || mode == TRANSFER_DATA_WITH_PERMS) &&
-				 SpooledJobFiles::jobRequiresSpoolDirectory( ad ) )
-			{
-				SpooledJobFiles::createJobSpoolDirectory( ad, PRIV_USER );
-			}
-			if ( !init_user_ids_from_ad(*ad->ownerinfo) ) {
-				dprintf( D_AUDIT | D_ERROR_ALSO, *rsock, "generalJobFilesWorkerThread(): "
-						 "failed to initialize user id for job %d.%d\n",
-						 cluster, proc );
-				s->timeout( 10 ); // avoid hanging due to huge timeout
-				refuse(s);
-				s->timeout(old_timeout);
-				return FALSE;
-			}
+		if ( !init_user_ids_from_ad(*ad->ownerinfo) ) {
+			dprintf( D_AUDIT | D_ERROR_ALSO, *rsock, "generalJobFilesWorkerThread(): "
+					 "failed to initialize user id for job %d.%d\n",
+					 cluster, proc );
+			s->timeout( 10 ); // avoid hanging due to huge timeout
+			refuse(s);
+			s->timeout(old_timeout);
+			return FALSE;
 		}
 #endif
 
@@ -6956,6 +6904,7 @@ Scheduler::generalJobFilesWorkerThread(void *arg, Stream* s)
 
 			// Send or receive files as needed
 		if ( mode == SPOOL_JOB_FILES || mode == SPOOL_JOB_FILES_WITH_PERMS ) {
+
 			// receive sandbox into the schedd
 			result = ftrans.DownloadFiles();
 
@@ -7036,10 +6985,6 @@ Scheduler::generalJobFilesWorkerThread(void *arg, Stream* s)
 			int universe = CONDOR_UNIVERSE_VANILLA;
 			ad->LookupInteger(ATTR_JOB_UNIVERSE, universe);
 			FreeJobAd(ad);
-
-			if(universe == CONDOR_UNIVERSE_GRID) {
-				aboutToSpawnJobHandler( cluster, proc, NULL );
-			}
 		}
 	}
 
@@ -7468,43 +7413,18 @@ Scheduler::updateGSICred(int cmd, Stream* s)
 	temp_proxy_path += ".tmp";
 	free(proxy_path);
 
+	// On unix, switch to user priv to access the file.
 	bool use_user_priv = false;
 #ifndef WIN32
-		// Check the ownership of the job's spool directory and switch
-		// our priv state if needed.
-		// The permissions on the spool directory may prevent us from
-		// stat'ing the proxy file directly as the wrong user.
-		// CRUFT: Once we remove the option to have the schedd chown
-		//   the job's spool directory (CHOWN_JOB_SPOOL_FILES), this
-		//   check can be removed (the files will always be owned by
-		//   the job owner).
-	struct stat si = {};
-	if (stat(SpoolSpace.c_str(), &si) != 0) {
-		dprintf( D_AUDIT | D_ERROR_ALSO, *rsock, "updateGSICred(%d): failed, "
-			"stat of spool dirctory for job %d.%d failed: %d\n",
-			cmd, jobid.cluster, jobid.proc, errno );
+	TemporaryPrivSentry sentry;
+	if ( !init_user_ids_from_ad(*jobad->ownerinfo) ) {
+		dprintf( D_AUDIT | D_ERROR_ALSO, *rsock, "init_user_ids() failed for user %s!\n",
+		         jobad->ownerinfo->Name() );
 		refuse(s);
 		return FALSE;
 	}
-	uid_t proxy_uid = si.st_uid;
-		// If the file's uid doesn't match the condor uid, then we need to
-		// switch to user priv to access the proxy file.
-	priv_state priv;
-	if ( proxy_uid == get_condor_uid() ) {
-			// We should already be in condor priv, but we want to save it
-			// in the 'priv' variable.
-		priv = set_condor_priv();
-		use_user_priv = false;
-	} else {
-		if ( !init_user_ids_from_ad(*jobad->ownerinfo) ) {
-			dprintf( D_AUDIT | D_ERROR_ALSO, *rsock, "init_user_ids() failed for user %s!\n",
-			         jobad->ownerinfo->Name() );
-			refuse(s);
-			return FALSE;
-		}
-		priv = set_user_priv();
-		use_user_priv = true;
-	}
+	set_user_priv();
+	use_user_priv = true;
 #endif
 
 		// Decode the proxy off the wire, and store into the
@@ -7549,11 +7469,6 @@ Scheduler::updateGSICred(int cmd, Stream* s)
 		delete continuation;
 	}
 
-#ifndef WIN32
-		// Now switch back to our old priv state
-	set_priv( priv );
-	uninit_user_ids();
-#endif
 	return rc;
 }
 
@@ -7948,8 +7863,27 @@ Scheduler::actOnJobs(int, Stream* s)
 		switch( action ) {
 		case JA_REMOVE_JOBS:
 		case JA_TRANSFER_AND_REMOVE_JOBS:
-				// Don't remove removed jobs
-			snprintf( buf, 256, "(ProcId is undefined || (%s!=%d)) && (", ATTR_JOB_STATUS, REMOVED );
+				// Don't remove removed jobs.  Also don't remove a job whose
+				// shadow is in the middle of terminating it: the shadow
+				// updates the queue (setting TerminationPending) and then
+				// writes the terminate event to the user log, so a tool that
+				// reacts to that event -- DAGMan condor_rm's its node jobs as
+				// it exits -- can otherwise remove a job that is already done
+				// and give it a second terminal event.  Nothing parks a job in
+				// these states, so it always leaves the queue on its own
+				// shortly and this cannot strand one.  Note that COMPLETED is
+				// deliberately NOT included: leave_in_queue parks jobs there
+				// indefinitely, still carrying TerminationPending (nothing
+				// ever clears it), and those must stay removable.  A rm that
+				// lands once the job is COMPLETED is handled in
+				// WriteAbortToUserLog() instead, by leaving out the duplicate
+				// event rather than refusing the remove.
+			snprintf( buf, sizeof(buf),
+			          "(ProcId is undefined || (%s!=%d && !(%s=?=true && (%s==%d || %s==%d)))) && (",
+			          ATTR_JOB_STATUS, REMOVED,
+			          ATTR_TERMINATION_PENDING,
+			          ATTR_JOB_STATUS, RUNNING,
+			          ATTR_JOB_STATUS, TRANSFERRING_OUTPUT );
 			break;
 		case JA_REMOVE_X_JOBS:
 				// only allow forced removal of previously "removed" jobs
@@ -8179,6 +8113,18 @@ Scheduler::actOnJobs(int, Stream* s)
 				results.record( tmp_id, AR_ALREADY_DONE );
 				jobs[i].cluster = -1;
 				continue;
+			}
+				// Same guard as the constraint clause above, for jobs
+				// named by id (condor_rm 123.0), which never see that
+				// clause: don't remove a job the shadow is terminating.
+			if( status == RUNNING || status == TRANSFERRING_OUTPUT ) {
+				bool termination_pending = false;
+				job_ad->LookupBool(ATTR_TERMINATION_PENDING, termination_pending);
+				if( termination_pending ) {
+					results.record( tmp_id, AR_BAD_STATUS );
+					jobs[i].cluster = -1;
+					continue;
+				}
 			}
 			break;
 		case JA_REMOVE_X_JOBS:
@@ -9877,7 +9823,24 @@ Scheduler::CmdDirectAttach(int, Stream* stream)
 
 	PROC_ID transfer_shadow_id( jobid.cluster, promptingToTransferProcID( jobid.proc  ) );
 	shadow_rec * transfer_shadow_rec = FindSrecByProcID(transfer_shadow_id);
+	// Before any job can map these catalogs, record what they contain, so
+	// that each job's shadow can verify that it would get the files it
+	// asked for; see common_files_check_registry.h.  (Only a transfer
+	// shadow, identified by its claim ID, above, can get here.)  If they
+	// conflict with the catalogs already staged in the same scope, no job
+	// may map them: the registry holds the prompting job, and we retire the
+	// transfer shadow, exactly as if its lease had expired (see
+	// mark_catalog_dead()).  Jobs blocked waiting for these catalogs are
+	// unblocked when it's reaped (see unregister_shadow_catalogs()).
 	if( transfer_shadow_rec != NULL &&
+		transfer_shadow_rec->cxfer_state == CXFER_STATE::STAGING &&
+		! CommonFilesCheckRegistry::recordStagedCopies( * transfer_shadow_rec, cmd_ad )
+	) {
+		transfer_shadow_rec->cxfer_state = CXFER_STATE::RETIRING;
+		if( transfer_shadow_rec->match ) {
+			send_vacate( transfer_shadow_rec->match, RELEASE_CLAIM );
+		}
+	} else if( transfer_shadow_rec != NULL &&
 		transfer_shadow_rec->cxfer_state == CXFER_STATE::STAGING
 	) {
 		// Setting this allows subsequent matches needing these catalogs
@@ -9987,13 +9950,7 @@ Scheduler::release_claim(int, Stream *sock)
 		mrec = it->second;
 		mrec->needs_release_claim = false;
 
-		// If this is an OCU request, need to unlink it from the OCU
-		if (mrec->is_ocu) {
-			OCU *ocu = getOCU(mrec->ocu_originator.cluster);
-			if (ocu) {
-				ocu->mrec = nullptr;
-			} 
-		}
+		// DelMrec unlinks an OCU's claim from its OCU.
 		DelMrec( mrec );
 	}
 	free(claim_id);
@@ -10041,9 +9998,17 @@ Scheduler::contactStartd( ContactStartdArgs* args )
 		// not really a job ad, but close enough for claiming purposes
 
 		// We delete this later, so dup it up here.
-		OCU *ocu = scheduler.getOCU(mrec->jid);
+		OwnerInfo *ocu_owner = nullptr;
+		OCU *ocu = scheduler.getOCU(mrec->jid.cluster, &ocu_owner);
 		if (ocu) {
 			jobAd = new ClassAd(ocu->ad);
+			// The startd takes the claim's user from the request.  Without
+			// it, the claimed slot has no RemoteUser, and the negotiator
+			// treats it as unclaimed: any job can match it, and the startd
+			// will hand the slot over, preempting the OCU's claim.
+			if (ocu_owner && ! jobAd->LookupExpr(ATTR_USER)) {
+				jobAd->Assign(ATTR_USER, ocu_owner->Name());
+			}
 		}
 	}
 
@@ -10116,7 +10081,7 @@ Scheduler::contactStartd( ContactStartdArgs* args )
 				if (replacement != mrec->jid) {
 					dprintf(D_FULLDEBUG, "StartupLimit replacing job %d.%d with %d.%d for match %s\n",
 						mrec->jid.cluster, mrec->jid.proc, replacement.cluster, replacement.proc, description.c_str());
-					mrec->jid = replacement;
+					SetMrecJobID(mrec, replacement);
 					delete jobAd;
 					jobAd = GetExpandedJobAd(mrec->jid, false);
 					if (!jobAd) {
@@ -10249,7 +10214,17 @@ Scheduler::claimedStartd( DCMsgCallback *cb ) {
 		// Re-enable the job for matching in the PrioRec array
 		// TODO: remove the PrioRec matched field and use the one in the JobQueueJob instead
 		auto * rec = findInPrioRec(match->jid);
-		if (rec) rec->matched = false;
+		if (rec) {
+			rec->matched = false;
+		} else if (JobQueueBase::IsJobId(match->jid)) {
+			// The PrioRec array was rebuilt while this claim request was
+			// in flight, and the rebuild left the job out because it had
+			// a match record.  Nothing else will put it back until some
+			// unrelated job change dirties the array (or the periodic
+			// twenty-minute rebuild), so the job would sit idle and
+			// unmatched.  Force a rebuild instead.
+			DirtyPrioRecArray();
+		}
 		scheduler.DelMrec(match);
 		return;
 	}
@@ -10329,7 +10304,9 @@ Scheduler::claimedStartd( DCMsgCallback *cb ) {
 	// punch holes in our security layer to authorize this startd for READ operations
 	//
 	std::string auth_hole_id;
-	if (msg->startd_fqu() && *msg->startd_fqu()) {
+	if (strcmp(msg->startd_fqu(), EXECUTE_SIDE_MATCHSESSION_FQU) == 0) {
+		auth_hole_id = msg->startd_fqu();
+	} else if (*msg->startd_fqu()) {
 		formatstr(auth_hole_id, "%s/%s", msg->startd_fqu(), msg->startd_ip_addr());
 	} else {
 		auth_hole_id = msg->startd_ip_addr();
@@ -10447,7 +10424,8 @@ Scheduler::claimedStartd( DCMsgCallback *cb ) {
 			// this at the lookup rather than in the branch below matters,
 			// because getBundle() can fail here (the bundle was removed while
 			// the match was in flight) and the OCU branch would then run.
-			OCU *ocu = slot->is_bundle ? nullptr : scheduler.getOCU(slot->jid);
+			OwnerInfo *ocu_owner = nullptr;
+			OCU *ocu = slot->is_bundle ? nullptr : scheduler.getOCU(slot->jid.cluster, &ocu_owner);
 			BundleRequest *bundle = slot->is_bundle ? scheduler.getBundle(slot->bundle_cluster) : nullptr;
 			if (bundle != nullptr) {
 				// This claim satisfies one slot of a bundle.  Hold it with no
@@ -10481,7 +10459,26 @@ Scheduler::claimedStartd( DCMsgCallback *cb ) {
 
 				// ATTR_OCU should already be true on newer startds, but May
 				// not be for older ones.  Force to true just to be sure.
-				slot->my_match_ad->Assign(ATTR_OCU, true);
+				slot->m_added_attrs.Assign(ATTR_OCU, true);
+
+				// Record whose claim this is, so FindRunnableJob can tell the
+				// OCU's owner from a borrower.  An idle claim has no
+				// RemoteOwner -- and RemoteOwner means "who is running here
+				// now" to the rest of the schedd, so we must not write it.
+				// Take the names from the user and project records so the
+				// spelling is the one FindRunnableJob compares against.
+				slot->m_added_attrs.Assign(ATTR_OCU_ID, ocu->ocu_id);
+				if (ocu_owner) {
+					slot->m_added_attrs.Assign(ATTR_OCU_OWNER, ocu_owner->Name());
+				}
+				std::string ocu_project;
+				if (ocu->ad.LookupString(ATTR_PROJECT_NAME, ocu_project) && ! ocu_project.empty()) {
+					const JobQueueProjectRec * pjrec = scheduler.find_projectinfo(ocu_project.c_str());
+					slot->m_added_attrs.Assign(ATTR_OCU_PROJECT, pjrec ? pjrec->Name() : ocu_project.c_str());
+				}
+				// m_added_attrs is reapplied whenever the match ad is refreshed
+				// from a new slot ad, so these survive that.
+				slot->my_match_ad->Update(slot->m_added_attrs);
 
 				// If we already have a match for this OCU, then delete this match
 				if (ocu->mrec) {
@@ -10795,7 +10792,6 @@ Scheduler::makeReconnectRecords( const PROC_ID & job, const ClassAd* match_ad )
 	srec->match = mrec;
 	srec->preempted = FALSE;
 	srec->removed = FALSE;
-	srec->conn_fd = -1;
 	srec->isZombie = FALSE;
 	srec->is_reconnect = true;
 	srec->keepClaimAttributes = false;
@@ -11223,7 +11219,7 @@ Scheduler::AddRunnableLocalJobs()
 				}
 				this->LocalUniverseJobsRunning++;
 
-				local_rec = add_shadow_rec( 0, id, CONDOR_UNIVERSE_LOCAL, NULL, -1, nullptr );
+				local_rec = add_shadow_rec( 0, id, CONDOR_UNIVERSE_LOCAL, NULL, nullptr );
 				addRunnableJob( local_rec );
 			} else {
 				// if there is a per-owner scheduler job limit that is smaller than the per-owner job limit
@@ -11251,16 +11247,7 @@ Scheduler::AddRunnableLocalJobs()
 				dprintf( D_FULLDEBUG,
 					 "Found idle scheduler universe job %d.%d\n",
 					 id.cluster, id.proc );
-				/*
-				  we've decided to spawn a scheduler universe job.
-				  instead of doing that directly, we'll go through our
-				  aboutToSpawnJobHandler() hook isntead.  inside
-				  aboutToSpawnJobHandlerDone(), if the job is a
-				  scheduler universe job, we'll spawn it then.  this
-				  wrapper handles all the logic for if we want to
-				  invoke the hook in its own thread or not, etc.
-				*/
-				callAboutToSpawnJobHandler( id.cluster, id.proc, NULL );
+				spawnJobHandler(id.cluster, id.proc, nullptr);
 			}
 		}
 	}
@@ -11506,7 +11493,7 @@ Scheduler::StartJob(match_rec* mrec, const PROC_ID & job_id)
 				}
 
 				shadow_rec * transfer_shadow_rec = add_shadow_rec( 0,
-					transfer_job_id, universe, mrec, -1, nullptr
+					transfer_job_id, universe, mrec, nullptr
 				);
 
 
@@ -11523,6 +11510,9 @@ Scheduler::StartJob(match_rec* mrec, const PROC_ID & job_id)
 				}
 				transfer_shadow_rec->cxfer_catalogs = catalogs_to_stage;
 				transfer_shadow_rec->cxfer_state = CXFER_STATE::STAGING;
+
+				// See common_files_check_registry.h.
+				CommonFilesCheckRegistry::stagingStarted( * transfer_shadow_rec, * job );
 
 				mrec->shadowRec = transfer_shadow_rec;
 
@@ -11560,7 +11550,7 @@ Scheduler::StartJob(match_rec* mrec, const PROC_ID & job_id)
 
 			{
 				shadow_rec * job_shadow_rec = add_shadow_rec(
-					0, job_id, universe, mrec, -1 , nullptr
+					0, job_id, universe, mrec, nullptr
 				);
 				job_shadow_rec->cxfer_catalogs = * catalogs;
 				job_shadow_rec->cxfer_state = CXFER_STATE::MAPPING;
@@ -11597,7 +11587,7 @@ Scheduler::StartJob(match_rec* mrec, const PROC_ID & job_id)
 			{
 				mark_serial_job_running(job_id);
 				shadow_rec * job_shadow_rec = add_shadow_rec(
-					0, job_id, universe, mrec, -1 , nullptr
+					0, job_id, universe, mrec, nullptr
 				);
 				job_shadow_rec->cxfer_catalogs = * catalogs;
 				job_shadow_rec->cxfer_state = CXFER_STATE::MAPPING;
@@ -11797,38 +11787,7 @@ Scheduler::StartJobHandler( int /* timerID */ )
 			continue;
 		}
 
-			// if we got this far, we're definitely starting the job,
-			// so deal with the aboutToSpawnJobHandler hook...
-		int universe = srec->universe;
-		bool srec_valid = callAboutToSpawnJobHandler( cluster, proc, srec );
-
-		//bool wantPS = 0;
-		//if(job_ad) { job_ad->LookupBool(ATTR_WANT_PARALLEL_SCHEDULING, wantPS); }
-
-		if( (job_ad && job_ad->UseParallelScheduler()) ||
-			(universe == CONDOR_UNIVERSE_MPI) ||
-			(universe == CONDOR_UNIVERSE_PARALLEL)
-			) {
-			
-			if (proc != 0) {
-				dprintf( D_ALWAYS, "StartJobHandler called for MPI or Parallel job, with "
-					   "non-zero procid for job (%d.%d)\n", cluster, proc);
-
-				continue;
-			}
-
-				// We've just called callAboutToSpawnJobHandler on procid 0,
-				// now call it on the rest of them.  All procs of an MPI/parallel
-				// cluster share this single procid-0 srec; if a per-proc call
-				// finds the job no longer runnable it deletes that shared srec,
-				// so stop as soon as srec is gone rather than pass a freed
-				// pointer back into callAboutToSpawnJobHandler.
-			proc = 1;
-			while( srec_valid && GetJobAd(cluster, proc) ) {
-				srec_valid = callAboutToSpawnJobHandler( cluster, proc, srec);
-				proc++;
-			}
-		}
+		spawnJobHandler(cluster, proc, srec);
 
 			// we're done trying to spawn a job at this time.  call
 			// tryNextJob() to let our timer logic handle the rest.
@@ -12227,7 +12186,6 @@ Scheduler::spawnShadow( shadow_rec* srec )
 	if( wants_reconnect ) {
 			// Now that the shadow is alive, the match is "ACTIVE"
 		mrec->setStatus( M_ACTIVE );
-		mrec->jid = job_id;
 		dprintf(D_FULLDEBUG, "Match (%s) - running %d.%d\n",
 		        mrec->description(), mrec->jid.cluster, mrec->jid.proc );
 
@@ -12456,6 +12414,14 @@ Scheduler::spawnJobHandlerRaw( shadow_rec* srec, const char* path,
 		}
 	}
 
+	// If this shadow will stage or map common files (not fall back), tell
+	// it what to expect, so it can verify that the job gets the files it
+	// asked for; see common_files_check_registry.h.  Reconnecting jobs are
+	// already running.
+	if( srec->cxfer_catalogs.size() > 0 && ! srec->is_reconnect ) {
+		CommonFilesCheckRegistry::addExpectations( * job_ad, * srec );
+	}
+
 	// If we're starting the transfer shadow, we probably don't need to mark
 	// the catalogs live (again), but let's avoid special cases if we can.
 	if( srec->cxfer_catalogs.size() > 0 ) {
@@ -12542,6 +12508,8 @@ Scheduler::spawnJobHandlerRaw( shadow_rec* srec, const char* path,
 	                                  cpArgs.priv(PRIV_ROOT)
 	                                        .reaperID(rid)
 	                                        .env(env)
+	                                        .wantCommandPort(TRUE)
+	                                        .wantUDPCommandPort(TRUE) // TODO do we need this?
 	                                        .familyInfo(fip)
 	                                        .std(std_fds_p)
 	                                        .niceInc(niceness)
@@ -12626,7 +12594,7 @@ Scheduler::start_std( match_rec* mrec, const PROC_ID & job_id, int univ )
 	mark_serial_job_running(job_id);
 
 	// add job to run queue
-	shadow_rec* srec=add_shadow_rec( 0, job_id, univ, mrec, -1 , nullptr );
+	shadow_rec* srec=add_shadow_rec( 0, job_id, univ, mrec, nullptr );
 	addRunnableJob( srec );
 	return srec;
 }
@@ -13226,8 +13194,6 @@ Scheduler::start_sched_universe_job(const PROC_ID & job_id)
 	pid = daemonCore->CreateProcessNew( a_out_name, args,
 		 cpArgs.priv(PRIV_USER_FINAL)
 		 .reaperID(shadowReaperId)
-		 .wantCommandPort(false)
-		 .wantUDPCommandPort(false)
 		 .familyInfo(&fi)
 		 .cwd(iwd.c_str())
 		 .env(&envobject)
@@ -13281,7 +13247,7 @@ Scheduler::start_sched_universe_job(const PROC_ID & job_id)
 		}
 	}
 
-	retval =  add_shadow_rec(pid, job_id, CONDOR_UNIVERSE_SCHEDULER, NULL, -1, cmd_secret.empty() ? nullptr : cmd_secret.c_str());
+	retval =  add_shadow_rec(pid, job_id, CONDOR_UNIVERSE_SCHEDULER, NULL, cmd_secret.empty() ? nullptr : cmd_secret.c_str());
 
 	if (retval) { success = true; }
 
@@ -13338,7 +13304,6 @@ shadow_rec::shadow_rec():
     match(NULL),
 	preempted(false),
 	preempt_pending(false),
-	conn_fd(-1),
 	removed(FALSE),
 	isZombie(FALSE),
 	is_reconnect(false),
@@ -13377,7 +13342,7 @@ shadow_rec::~shadow_rec()
 
 struct shadow_rec *
 Scheduler::add_shadow_rec( int pid, const PROC_ID & job_id, int univ,
-						   match_rec* mrec, int fd, const char* secret )
+						   match_rec* mrec, const char* secret )
 {
 	shadow_rec *new_rec = new shadow_rec;
 	// dprintf( D_ALWAYS, "(1) new shadow_rec = %p\n", new_rec );
@@ -13388,20 +13353,55 @@ Scheduler::add_shadow_rec( int pid, const PROC_ID & job_id, int univ,
 	new_rec->match = mrec;
 	new_rec->preempted = FALSE;
 	new_rec->removed = FALSE;
-	new_rec->conn_fd = fd;
 	new_rec->isZombie = FALSE;
 	new_rec->keepClaimAttributes = false;
 	if (secret) { new_rec->secret = strdup(secret); }
 
 	if (pid) {
 		add_shadow_rec(new_rec);
-	} else if ( new_rec->match && new_rec->match->pool ) {
-		SetAttributeString(new_rec->job_id.cluster, new_rec->job_id.proc,
-						ATTR_REMOTE_POOL,
-						new_rec->match->pool,
-						NONDURABLE);
 	}
 	return new_rec;
+}
+
+// Record in the job ad, as ATTR_JOB_ACTIVATION_REQUEST_MEMORY, the value
+// RequestMemory evaluates to for the activation that is starting.  This is
+// the same value GetExpandedJobAd() hands the shadow or local starter, but
+// unlike that, it is persisted, so it is still known after a reconnect and
+// is in every epoch and history ad even when RequestMemory is an expression.
+// Must be called within a transaction.
+static void
+setActivationRequestMemory(const shadow_rec &srec)
+{
+	const PROC_ID &job_id = srec.job_id;
+	JobQueueJob *job = GetJobAd(job_id);
+	if ( ! job || srec.universe == CONDOR_UNIVERSE_SCHEDULER) {
+		return;
+	}
+
+	ClassAd *startd_ad = nullptr;
+	if (srec.match) {
+		startd_ad = srec.match->my_match_ad;
+	} else if (srec.universe == CONDOR_UNIVERSE_LOCAL) {
+		startd_ad = scheduler.getLocalStarterAd();
+	}
+
+	classad::Value val;
+	long long ival = 0;
+	double rval = 0.0;
+		// Evaluating the unexpanded job ad is fine: $$() can't appear in a
+		// numeric RequestMemory, since the ClassAd parser rejects it outside
+		// a string, and a string RequestMemory never matches a slot anyway.
+		// dollarDollarExpand() evaluates the unexpanded ad the same way.
+		// The result may be real-valued, e.g. for MemoryUsage * 1.5.
+	bool evaluated = EvalAttr(ATTR_REQUEST_MEMORY, job, startd_ad, val);
+	if (evaluated && val.IsIntegerValue(ival)) {
+		SetAttributeInt(job_id.cluster, job_id.proc, ATTR_JOB_ACTIVATION_REQUEST_MEMORY, ival);
+	} else if (evaluated && val.IsRealValue(rval)) {
+		SetAttributeFloat(job_id.cluster, job_id.proc, ATTR_JOB_ACTIVATION_REQUEST_MEMORY, rval);
+	} else {
+			// Don't leave behind the value from a previous activation.
+		DeleteAttribute(job_id.cluster, job_id.proc, ATTR_JOB_ACTIVATION_REQUEST_MEMORY);
+	}
 }
 
 void add_shadow_birthdate(int cluster, int proc, bool is_reconnect)
@@ -13463,25 +13463,11 @@ void add_shadow_birthdate(int cluster, int proc, bool is_reconnect)
 		// Update the job's counter for the number of times a shadow
 		// was started (if this job has a shadow at all, that is).
 		// For the local universe, "shadow" means local starter.
-	int num = 0;
-	switch (job_univ) {
-	case CONDOR_UNIVERSE_SCHEDULER:
-			// CRUFT: ATTR_JOB_RUN_COUNT is deprecated
-		if (GetAttributeInt(cluster, proc, ATTR_JOB_RUN_COUNT, &num) < 0) {
-			num = 0;
-		}
-		num++;
-		SetAttributeInt(cluster, proc, ATTR_JOB_RUN_COUNT, num);
-		break;
-
-	default:
-		if (GetAttributeInt(cluster, proc, ATTR_NUM_SHADOW_STARTS, &num) < 0) {
-			num = 0;
-		}
+	if (job_univ != CONDOR_UNIVERSE_SCHEDULER) {
+		int num = 0;
+		GetAttributeInt(cluster, proc, ATTR_NUM_SHADOW_STARTS, &num);
 		num++;
 		SetAttributeInt(cluster, proc, ATTR_NUM_SHADOW_STARTS, num);
-			// CRUFT: ATTR_JOB_RUN_COUNT is deprecated
-		SetAttributeInt(cluster, proc, ATTR_JOB_RUN_COUNT, num);
 	}
 
 		// Scheduler and local universe jobs have no shadow to record
@@ -13814,6 +13800,15 @@ Scheduler::add_shadow_rec( shadow_rec* new_rec )
 
 	if(! transfer_proc) {
 		GetAttributeInt( cluster, proc, ATTR_JOB_UNIVERSE, &new_rec->universe );
+		if ( ! new_rec->is_reconnect) {
+			setActivationRequestMemory( *new_rec );
+				// A new activation is starting, so don't let the value
+				// from the previous one linger until the first update.
+			JobQueueJob *job = GetJobAd( cluster, proc );
+			if ( job && job->Lookup( ATTR_CURRENT_WASTED_MEMORY_GB_HOURS ) ) {
+				DeleteAttribute( cluster, proc, ATTR_CURRENT_WASTED_MEMORY_GB_HOURS );
+			}
+		}
 		add_shadow_birthdate( cluster, proc, new_rec->is_reconnect );
 		CommitTransactionOrDieTrying();
 
@@ -14279,6 +14274,7 @@ Scheduler::delete_shadow_rec( shadow_rec *rec )
 		DeleteAttribute( cluster, proc, ATTR_TRANSFERRING_INPUT );
 		DeleteAttribute( cluster, proc, ATTR_TRANSFERRING_OUTPUT );
 		DeleteAttribute( cluster, proc, ATTR_TRANSFER_QUEUED );
+		SetAttributeInt( cluster, proc, ATTR_LAST_SUSPENSION_TIME, 0 );
 	} else {
 		dprintf( D_FULLDEBUG, "Job %d.%d has keepClaimAttributes set to true. "
 					    "Not removing %s and %s attributes.\n",
@@ -14336,9 +14332,6 @@ Scheduler::delete_shadow_rec( shadow_rec *rec )
 		shadowsByPid.erase(pid);
 	}
 	shadowsByProcID.erase(rec->job_id);
-	if ( rec->conn_fd != -1 ) {
-		close(rec->conn_fd);
-	}
 
 	if ( rec->universe != CONDOR_UNIVERSE_SCHEDULER &&
 		 rec->universe != CONDOR_UNIVERSE_LOCAL ) {
@@ -14364,13 +14357,8 @@ void
 mark_job_running(const PROC_ID & job_id)
 {
 	int status = 0;
-	int orig_max = 1; // If it was not set this is the same default
 
 	GetAttributeInt(job_id.cluster, job_id.proc, ATTR_JOB_STATUS, &status);
-	GetAttributeInt(job_id.cluster, job_id.proc, ATTR_MAX_HOSTS, &orig_max);
-	SetAttributeInt(job_id.cluster, job_id.proc, ATTR_ORIG_MAX_HOSTS,
-					orig_max);
-
 
 	if( status == RUNNING ) {
 		EXCEPT( "Trying to run job %d.%d, but already marked RUNNING!",
@@ -14382,8 +14370,6 @@ mark_job_running(const PROC_ID & job_id)
 	SetAttributeInt(job_id.cluster, job_id.proc, ATTR_JOB_STATUS, status);
 	SetAttributeInt(job_id.cluster, job_id.proc,
 					ATTR_ENTERED_CURRENT_STATUS, time(0) );
-	SetAttributeInt(job_id.cluster, job_id.proc,
-					ATTR_LAST_SUSPENSION_TIME, 0 );
 
 
 		// If this is a scheduler universe job, increment the
@@ -14464,13 +14450,8 @@ void
 _mark_job_stopped(const PROC_ID & job_id)
 {
 	int		status    = 0;
-	int		orig_max  = 0;
-	int		had_orig  = 0;
 
 		// NOTE: This function is wrapped in a NONDURABLE transaction.
-
-	had_orig = GetAttributeInt(job_id.cluster, job_id.proc,
-								ATTR_ORIG_MAX_HOSTS, &orig_max);
 
 	GetAttributeInt(job_id.cluster, job_id.proc, ATTR_JOB_STATUS, &status);
 
@@ -14503,15 +14484,6 @@ _mark_job_stopped(const PROC_ID & job_id)
 		SetAttributeInt(job_id.cluster, job_id.proc, ATTR_JOB_STATUS, IDLE);
 		SetAttributeInt( job_id.cluster, job_id.proc,
 						 ATTR_ENTERED_CURRENT_STATUS, time(0) );
-		SetAttributeInt( job_id.cluster, job_id.proc,
-						 ATTR_LAST_SUSPENSION_TIME, 0 );
-
-		if (had_orig >= 0) {
-			SetAttributeInt(job_id.cluster, job_id.proc, ATTR_MAX_HOSTS,
-							orig_max);
-		}
-		DeleteAttribute( job_id.cluster, job_id.proc, ATTR_REMOTE_POOL );
-
 	}	
 }
 
@@ -14964,19 +14936,11 @@ set_job_status(JobQueueJob * job, int status)
 		for (job = clusterad->FirstJob(); job != nullptr; job = clusterad->NextJob(job)) {
 			SetAttributeInt(job->jid.cluster, job->jid.proc, ATTR_JOB_STATUS, status);
 			SetAttributeInt(job->jid.cluster, job->jid.proc, ATTR_ENTERED_CURRENT_STATUS, now);
-			long long lst = 0;
-			if (job->LookupInteger(ATTR_LAST_SUSPENSION_TIME, lst) && lst != 0) {
-				SetAttributeInt(job->jid.cluster, job->jid.proc, ATTR_LAST_SUSPENSION_TIME, 0);
-			}
 		}
 	} else if (job->IsJob() || job->IsCluster()) {
 		if (job->IsCluster()) { ASSERT(status == JOB_STATUS_IDLE || status == JOB_STATUS_PREPARING); }
 		SetAttributeInt(job->jid.cluster, job->jid.proc, ATTR_JOB_STATUS, status);
 		SetAttributeInt(job->jid.cluster, job->jid.proc, ATTR_ENTERED_CURRENT_STATUS, now);
-		long long lst = 0;
-		if (job->LookupInteger(ATTR_LAST_SUSPENSION_TIME, lst) && lst != 0) {
-			SetAttributeInt(job->jid.cluster, job->jid.proc, ATTR_LAST_SUSPENSION_TIME, 0);
-		}
 	}
 
 	// Nothing written in this transaction requires immediate
@@ -15037,7 +15001,9 @@ Scheduler::child_exit(int pid, int status)
 					ocu->ad.LookupInteger(ATTR_OCU_CLAIMED_TIME, ocu_claimed_time);
 					ocu_claimed_time += now - srec->match->entered_current_status;
 					ocu->ad.Assign(ATTR_OCU_CLAIMED_TIME, ocu_claimed_time);
-					ocu->state = 'I';
+					if (ocu->mrec == srec->match) {
+						ocu->state = 'I';
+					}
 				}
 			}
 		}
@@ -15111,6 +15077,19 @@ Scheduler::child_exit(int pid, int status)
 		if( IsLocalUniverse(srec) ) {
 			daemonCore->Kill_Family(pid);
 			srec_was_local_universe = true;
+
+			// The local starter normally removes its own scratch
+			// directory, but if it crashed, it may have left it behind.
+			std::string scratch_name = "dir_" + std::to_string(pid);
+			Directory execute_dir(LocalUnivExecuteDir, PRIV_ROOT);
+			if (execute_dir.Find_Named_Entry(scratch_name.c_str())) {
+				dprintf(D_ALWAYS, "Local starter pid %d left behind %s, removing it\n",
+						pid, execute_dir.GetFullPath());
+				if ( ! execute_dir.Remove_Current_File()) {
+					dprintf(D_ERROR, "Failed to remove local universe scratch directory %s\n",
+							execute_dir.GetFullPath());
+				}
+			}
 			name = "Local starter";
 			//
 			// Following the scheduler universe example, we need
@@ -15470,6 +15449,15 @@ Scheduler::transferShadowExitCode( PROC_ID job_id, int exit_code ) {
 		// As far as I can tell, the shadow no longer generates these.
 		case JOB_CKPTED:
 		case JOB_NO_CKPT_FILE:
+
+			// A transfer shadow refused to stage the prompting job's common
+			// files because they don't match the rest of its cluster or DAG
+			// (or couldn't be verified); see common_files_check_registry.h.
+			// (Not JOB_SHOULD_HOLD, above, which would force the whole scope
+			// to fall back to uncommon transfer.)
+			if( exit_code == JOB_CXFER_FAILED_HOLD ) {
+				CommonFilesCheckRegistry::holdPromptingJob( job_id );
+			}
 
 			if( exit_code == JOB_CKPTED
 			 || exit_code == JOB_SHOULD_REQUEUE
@@ -16179,8 +16167,6 @@ Scheduler::scheduler_univ_job_exit(int pid, int status, shadow_rec * srec)
 	}
 
 	if(exited) {
-		SetAttributeInt( job_id.cluster, job_id.proc, 
-						ATTR_JOB_EXIT_STATUS, WEXITSTATUS(status) );
 		SetAttribute( job_id.cluster, job_id.proc,
 					  ATTR_ON_EXIT_BY_SIGNAL, "FALSE" );
 		SetAttributeInt( job_id.cluster, job_id.proc,
@@ -17865,6 +17851,11 @@ Scheduler::schedd_exit()
 		CronJobMgr = NULL;
 	}
 
+		// Give back claims we are not using.  The next incarnation of
+		// the schedd doesn't know about them, so otherwise they are
+		// stranded on the startd until their lease expires.
+	release_idle_claims_for_exit();
+
 		// write a clean job queue on graceful shutdown so we can
 		// quickly recover on restart
 	CleanJobQueue();
@@ -17884,6 +17875,48 @@ Scheduler::schedd_exit()
 
 	dprintf( D_ALWAYS, "All shadows are gone, exiting.\n" );
 	DC_Exit(0);
+}
+
+
+// On graceful exit, release every claim that has no shadow: idle claims,
+// such as an OCU's claim or a claim kept while idle.  By the time we get
+// here all shadows are gone.  A claim whose job we expect to reconnect to
+// after the restart was already forgotten (without being released) when
+// its shadow record was deleted, so it is not in the matches table.
+// Send the release synchronously, since we are about to exit, but give up
+// after a fixed time so an unresponsive startd can't hold up the exit.
+void
+Scheduler::release_idle_claims_for_exit()
+{
+	const time_t deadline = time(nullptr) + param_integer("SCHEDD_EXIT_RELEASE_CLAIMS_TIMEOUT", 20, 0);
+	int released = 0;
+	int skipped = 0;
+	for (const auto & [id, mrec] : matches) {
+		if (mrec->shadowRec || mrec->is_dedicated || !mrec->needs_release_claim) {
+			continue;
+		}
+		if (time(nullptr) >= deadline) {
+			skipped++;
+			continue;
+		}
+		classy_counted_ptr<DCStartd> startd = new DCStartd(mrec->description(), nullptr, mrec->peer, mrec->claimId());
+		classy_counted_ptr<DCClaimIdMsg> msg = new DCClaimIdMsg(RELEASE_CLAIM, mrec->claimId());
+		msg->setSuccessDebugLevel(D_ALWAYS);
+		msg->setTimeout(2);
+		msg->setStreamType(Stream::reli_sock);
+		if (mrec->use_sec_session) {
+			std::string sessbuf;
+			msg->setSecSessionId(mrec->secSessionId(sessbuf));
+		}
+		dprintf(D_ALWAYS, "Releasing idle claim %s%s before exiting\n",
+			mrec->description(), mrec->is_ocu ? " (OCU)" : "");
+		startd->sendBlockingMsg(msg.get());
+		mrec->needs_release_claim = false;
+		released++;
+	}
+	if (released || skipped) {
+		dprintf(D_ALWAYS, "Released %d idle claims before exiting; ran out of time for %d more\n", released, skipped);
+	}
 }
 
 
@@ -18280,19 +18313,28 @@ Scheduler::unlinkMrec(match_rec* match)
 
 	PROC_ID jobId{match->jid};
 
-	// If this match was an ocu holder, make sure to update the
-	// correct job.
-	if (match->is_ocu && jobId.cluster == -1 && jobId.proc == -1) {
-		jobId = match->ocu_originator;
-		OCU *ocu = scheduler.getOCU(jobId.cluster);
-		if (ocu) {
-			time_t ocu_claimed_time = 0;
-			ocu->ad.LookupInteger(ATTR_OCU_CLAIMED_TIME, ocu_claimed_time);
-			ocu_claimed_time += time(0) - match->entered_current_status;
-			ocu->ad.Assign(ATTR_OCU_CLAIMED_TIME, ocu_claimed_time);
+	// If this match holds a claim for an OCU, unlink it from the OCU,
+	// whether the claim is idle or running a job, so the OCU never points
+	// at a deleted match and will negotiate for a new claim.  Only touch
+	// the OCU if this is its current match: a second (duplicate) claim for
+	// the same OCU must not mark the OCU unclaimed.
+	if (match->is_ocu) {
+		OCU *ocu = scheduler.getOCU(match->ocu_originator.cluster);
+		if (ocu && ocu->mrec == match) {
+			if (match->status == M_CLAIMED) {
+				time_t ocu_claimed_time = 0;
+				ocu->ad.LookupInteger(ATTR_OCU_CLAIMED_TIME, ocu_claimed_time);
+				ocu_claimed_time += time(nullptr) - match->entered_current_status;
+				ocu->ad.Assign(ATTR_OCU_CLAIMED_TIME, ocu_claimed_time);
+			}
+			dprintf(D_ALWAYS, "OCU %d lost its claim %s\n", ocu->ocu_id, match->description());
+			ocu->mrec = nullptr;
 			ocu->state = 'U';
+			dirtyJobQueue();
 		}
-		dirtyJobQueue();
+		if (jobId.cluster == -1 && jobId.proc == -1) {
+			jobId = match->ocu_originator;
+		}
 	}
 
 	// If this match was holding (or on its way to holding) a slot for a bundle,
@@ -19680,11 +19722,6 @@ holdJobRaw( int cluster, int proc, const char* reason,
 				 ATTR_ENTERED_CURRENT_STATUS, cluster, proc );
 	}
 
-	if( SetAttributeInt(cluster, proc, ATTR_LAST_SUSPENSION_TIME, 0) < 0 ) {
-		dprintf( D_ALWAYS, "WARNING: Failed to set %s for job %d.%d\n",
-				 ATTR_LAST_SUSPENSION_TIME, cluster, proc );
-	}
-
 	// Update count in job ad of "system holds", whatever that is supposed to mean
 	// (this is a legacy attribute from way back when, keep it the same as it was for now)
 	if ( system_hold ) {
@@ -19824,11 +19861,6 @@ releaseJobRaw( int cluster, int proc, const char* reason,
 						time(0)) < 0 ) {
 		dprintf( D_ALWAYS, "WARNING: Failed to set %s for job %d.%d\n",
 				 ATTR_ENTERED_CURRENT_STATUS, cluster, proc );
-	}
-
-	if( SetAttributeInt(cluster, proc, ATTR_LAST_SUSPENSION_TIME, 0 ) < 0 ) {
-		dprintf( D_ALWAYS, "WARNING: Failed to set %s for job %d.%d\n",
-				 ATTR_LAST_SUSPENSION_TIME, cluster, proc );
 	}
 
 	if ( write_to_user_log ) {
@@ -21257,7 +21289,7 @@ Scheduler::RecycleShadow(int /*cmd*/, Stream *stream)
 
 	mrec->setStatus( M_ACTIVE );
 
-	callAboutToSpawnJobHandler(new_job_id.cluster, new_job_id.proc, srec);
+	finishRecycleShadow(srec);
 	return KEEP_STREAM;
 }
 
@@ -21535,6 +21567,8 @@ Scheduler::launch_local_startd() {
 		 .reaperID(rid)
 		 .env(&env)
 		 .daemonSock(daemon_sock.c_str())
+		 .wantCommandPort(TRUE)
+		 .wantUDPCommandPort(TRUE) // TODO do we need this?
 	);
 	dprintf(D_ALWAYS, "Launched startd for local jobs with pid %d\n", m_local_startd_pid);
 	return TRUE;
@@ -22474,6 +22508,13 @@ Scheduler::post_transform_adjustments(
 	bool /* is_late_mat */,
 	bool /* project_is_cluster_attr */
 ) {
+	// adjustments is cluster only, but we will adjust the proc0 ad
+	// because this called along with the transforms which do not
+	// transform the cluster ad except for factory jobs.
+	// SetAttribute will make sure that attributes written to proc0
+	// that are cluster-only will end up in the cluster ad.
+	if (jid.proc > 0) return 0;
+
 	// Combine ATTR_COMMON_INPUT_FILES (if any) with
 	// ATTR_COMMON_INPUT_CATALOGS (if any) to produce ATTR_REQUESTED_CATALOGS,
 	// a ClassAd list of catalog (simple) name strings.
@@ -22506,14 +22547,26 @@ Scheduler::post_transform_adjustments(
 	}
 
 	if( requested_catalogs.size() > 0 ) {
+
 		auto rc = std::make_unique<classad::ExprList>();
 		auto rcid = std::make_unique<classad::ExprList>();
+
+		// computeCatalogID uses GlobalJobId to get the schedd name
+		// but the cluster ad doesn't have a GlobalJobId, so we will fake
+		// enough of a GlobalJobId to satisfy computeCatalogId for it.
+		// TODO: store in the cluster ad an attribute that computeCatalogId
+		// can use instead of the GLOBAL_JOB_AD for the schedd identifier.
+		// then we can remove this code.
+		bool has_global_job_id = ad->Lookup(ATTR_GLOBAL_JOB_ID);
+		if ( ! has_global_job_id) {
+			std::string global_id = std::string(Name) + "#";
+			ad->Assign(ATTR_GLOBAL_JOB_ID, global_id);
+		}
 
 		std::string empty;
 		for( const auto & catalog : requested_catalogs ) {
 			classad::ExprTree * l = classad::Literal::MakeString( catalog );
 			rc->push_back( l );
-
 
 			auto catalogID = computeCatalogID( * ad, catalog );
 			if( ! catalogID ) {
@@ -22528,6 +22581,9 @@ Scheduler::post_transform_adjustments(
 			rcid->push_back( m );
 		}
 
+		// remove the fake GlobalJobId we put into the cluster ad
+		if ( ! has_global_job_id) { ad->Delete(ATTR_GLOBAL_JOB_ID); }
+
 		// This should be reimplemented to do what the job transforms do
 		// (turn on dirty tracking and call set_dirty_attributes()), only
 		// with set_dirty_attributes() refactored so that it can be used
@@ -22536,9 +22592,8 @@ Scheduler::post_transform_adjustments(
 		// SetAttributeExpr() unparses the expression and does not take
 		// ownership, so rc is freed when it goes out of scope.
 		int rv = SetAttributeExpr(
-			jid.cluster, jid.proc, ATTR_REQUESTED_CATALOGS, rc.get(),
-			SetAttribute_SubmitTransform
-		);
+			jid, ATTR_REQUESTED_CATALOGS, rc.get(),
+			SetAttribute_SubmitTransform);
 		if( rv != 0 ) {
 			if( errorStack ) {
 				errorStack->pushf( "CXFER", 2, "Failed to set job attribute "
@@ -22549,9 +22604,8 @@ Scheduler::post_transform_adjustments(
 		}
 
 		rv = SetAttributeExpr(
-			jid.cluster, jid.proc, ATTR_REQUESTED_CATALOG_IDS, rcid.get(),
-			SetAttribute_SubmitTransform
-		);
+			jid, ATTR_REQUESTED_CATALOG_IDS, rcid.get(),
+			SetAttribute_SubmitTransform);
 		if( rv != 0 ) {
 			if( errorStack ) {
 				errorStack->pushf( "CXFER", 3, "Failed to set job attribute "
@@ -22559,6 +22613,16 @@ Scheduler::post_transform_adjustments(
 					"common file transfer: %d.", rv );
 			}
 			return -1;
+		}
+
+		// when we add/update an ad here, SetAttribute will change the transaction
+		// but not the temporary cluster ad we use for transforms, so we need to insert
+		// attributes into that ad explicitly for the benefit of the next ad that gets
+		// transformed.
+		ClassAd * clusterAd = ad->GetChainedParentAd();
+		if (clusterAd) {
+			clusterAd->Insert(ATTR_REQUESTED_CATALOGS, rc.release());
+			clusterAd->Insert(ATTR_REQUESTED_CATALOG_IDS, rcid.release());
 		}
 	}
 

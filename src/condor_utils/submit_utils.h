@@ -23,6 +23,14 @@
 #include "condor_config.h" // for MACRO_SOURCE
 #include <dc_schedd.h> // for ShouldTransferFiles_t
 
+// comment/uncomment to enable/disable submit_utils stuff that
+// supports multiple queue statements in condor_q
+// (hopefully we wont need to enable this again!)
+//#define SUPPORT_FOR_MULTIPLE_QUEUE_STATEMENTS
+
+// comment/uncomment this line to enable/disable submit option
+// to pack multiple queue foreach items (tasks) into a job.
+#define SUPPORT_FOR_TASK_PACKING 1
 
 /*
 **	submit keywords that control submit behavior
@@ -121,21 +129,16 @@
 #define SUBMIT_KEY_ArcResources "arc_resources"
 #define SUBMIT_KEY_ArcDataStaging "arc_data_staging"
 #define SUBMIT_KEY_RendezvousDir "rendezvousdir"
+#define SUBMIT_KEY_BatchCpuCount "batch_cpu_count"
+#define SUBMIT_KEY_BatchCpusPerNode "batch_cpus_per_node"
 #define SUBMIT_KEY_BatchExtraSubmitArgs "batch_extra_submit_args"
+#define SUBMIT_KEY_BatchNodeCount "batch_node_count"
 #define SUBMIT_KEY_BatchProject "batch_project"
 #define SUBMIT_KEY_BatchQueue "batch_queue"
 #define SUBMIT_KEY_BatchRuntime "batch_runtime"
-
-#define SUBMIT_KEY_FileRemaps "file_remaps"
-#define SUBMIT_KEY_BufferFiles "buffer_files"
-#define SUBMIT_KEY_BufferSize "buffer_size"
-#define SUBMIT_KEY_BufferBlockSize "buffer_block_size"
+#define SUBMIT_KEY_BatchWholeNodes "batch_whole_nodes"
 
 #define SUBMIT_KEY_StackSize "stack_size"
-#define SUBMIT_KEY_FetchFiles "fetch_files"
-#define SUBMIT_KEY_CompressFiles "compress_files"
-#define SUBMIT_KEY_AppendFiles "append_files"
-#define SUBMIT_KEY_LocalFiles "local_files"
 
 #define SUBMIT_KEY_EncryptExecuteDir "encrypt_execute_directory"
 #define SUBMIT_KEY_StarterDebug "starter_debug"
@@ -193,6 +196,9 @@
 
 #define SUBMIT_KEY_OutputDestination "output_destination"
 #define SUBMIT_KEY_OutputDirectory "output_directory"
+#define SUBMIT_KEY_OrganizedOutputBase "organized_output_directory"
+#define SUBMIT_KEY_OrganizedOutput "organized_output"
+#define SUBMIT_KEY_OrganizedOutputPattern "organized_output_pattern"
 
 #define SUBMIT_KEY_StreamInput "stream_input"
 #define SUBMIT_KEY_StreamOutput "stream_output"
@@ -897,8 +903,7 @@ protected:
 	int ComputeIWD();
 	int SetIWD();		  /* factory:ok */
 
-
-	int SetExecutable();  /* run once if */ // TODO: split out some functionality
+	int SetExecutable();  /* run once if */
 	int SetArguments();  /* run once if */
 	int SetGridParams();  /* run once if, grid universe only */
 	int SetVMParams();  /* run once if, VM universe only */
@@ -924,7 +929,7 @@ protected:
 	int SetKillSig();  /* run once if */
 	char *fixupKillSigName(char* sig);
 
-	int SetImageSize(); /* run always */ // TODO: , split out request_disk
+	int SetImageSize(); /* run always */
 
 	int SetRequestResources(); /* n attrs, prunable by pattern */
 	int SetConcurrencyLimits();  /* 2 attrs, prunable */
@@ -932,6 +937,7 @@ protected:
 	int SetOAuth(); /* 1 attr, prunable, factory:ok */
 
 	int SetSimpleJobExprs(); /* run always */
+	int SetOutputDirSpecial(); /* run always, factory ok */
 	int SetExtendedJobExprs(); /* run always */
 	int SetAutoAttributes(); /* run always */
 	int ReportCommonMistakes(); /* run always */
@@ -951,6 +957,7 @@ protected:
 	int SetForcedAttributes();	// set +Attrib (MY.Attrib) hashtable keys directly into the job ad.  this should be called last.
 
 	int ProcessJobsetAttributes();
+	int ProcessBatchAttributes(); // JobBatchName and JobBatchId must not contain newlines. call after SetForcedAttributes
 
 	// check if the job ad has  Cron attributes set, checked by SetRequirements
 	// return value is NULL if false,
@@ -989,6 +996,11 @@ private:
 	int SetProtectedURLTransferLists();    /* used by FixupTransferInputFiles*/
 	int SetBuiltInOnEvictCheck(const char * attr, const char * subkey, int scale, const char * line, const char * incr=nullptr);
 
+	// helper for organized output. returns the unexpanded output directory (base/pattern)
+	// or nullptr if organized output is not in effect. if pattern_out is not null, it is
+	// set to the unexpanded pattern (without the base) so that it can be validated after expansion
+	const char* UnexpandedOrganizedOutputDirectory(std::string & buffer, bool ignore_errors=false, const char ** pattern_out=nullptr);
+
 	void handleAVPairs(const char * s, const char * j,
 	  const char * sp, const char * jp,
 	  const YourStringNoCase & gt );      /* used by SetGridParams */
@@ -999,7 +1011,6 @@ private:
 };
 
 //#ifdef SUPPORT_FOR_MULTIPLE_QUEUE_STATEMENTS
-//#ifdef SUPPORT_FOR_TASK_PACKING
 
 struct SubmitStepFromQArgs {
 
@@ -1133,7 +1144,7 @@ struct SubmitStepFromQArgs {
 		if (selected && ! m_fea.items.empty()) {
 			// convert item_index from [0...n] to [slice start... end]
 			// we are done iterating when translate returns false
-			if ( ! m_fea.slice.translate(item_index, m_fea.items.size())) {
+			if ( ! m_fea.slice.translate(item_index, static_cast<int>(m_fea.items.size()))) {
 				m_done = true;
 				return 0;
 			}

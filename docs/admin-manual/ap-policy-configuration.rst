@@ -279,7 +279,7 @@ cluster of compute nodes. For the pool without an obvious choice for an access p
 one that is likely to be up and running all the time. All of HTCondor's
 other resource requirements for an access point apply to this machine,
 such as having enough disk space in the spool directory to hold jobs.
-See :ref:`admin-manual/logging:directories` for more information.
+See :ref:`admin-manual/monitoring:directories` for more information.
 
 Configuration Examples for Dedicated Resources
 ''''''''''''''''''''''''''''''''''''''''''''''
@@ -893,9 +893,9 @@ The types are:
         the job ran on.
 
 The transfer records describe a transfer, not a job, so only a few job
-attributes are copied into them: the job's user, project name, global job id
-and the machine it ran on are always included, and
-:macro:`TRANSFER_JOB_ATTRS` names any others to copy.  A single record type can
+attributes are copied into them: the job's user, project name, global job id,
+DAGMan job id, batch id, batch name, and the machine it ran on are always
+included, and :macro:`TRANSFER_JOB_ATTRS` names any others to copy.  A single record type can
 override that list with a knob of its own named after the type --
 ``INPUT_JOB_ATTRS``, ``OUTPUT_JOB_ATTRS``, ``CHECKPOINT_JOB_ATTRS`` or
 ``COMMON_JOB_ATTRS``.  Attributes that a job does not have are skipped.

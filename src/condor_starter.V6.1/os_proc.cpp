@@ -63,7 +63,7 @@ ReliSock *sns = 0;
 
 /* OsProc class implementation */
 
-OsProc::OsProc( ClassAd* ad ) : howCode(-1), cgroupActive(false)
+OsProc::OsProc( ClassAd* ad ) : howCode(-1)
 {
     dprintf ( D_FULLDEBUG, "In OsProc::OsProc()\n" );
 	JobAd = ad;
@@ -632,7 +632,6 @@ OsProc::StartJob(FamilyInfo* family_info, FilesystemRemap* fs_remap=NULL)
 	OptionalCreateProcessArgs cpArgs(create_process_err_msg);
 	JobPid = daemonCore->CreateProcessNew( JobName, args,
 		 cpArgs.priv(PRIV_USER_FINAL)
-		.wantCommandPort(FALSE).wantUDPCommandPort(FALSE)
 		.env(&job_env).cwd(job_iwd).familyInfo(family_info)
 		.std(fds).niceInc(nice_inc).jobOptMask(job_opt_mask)
 		.coreHardLimit(core_size_ptr).affinityMask(affinity_mask)
@@ -720,9 +719,6 @@ OsProc::StartJob(FamilyInfo* family_info, FilesystemRemap* fs_remap=NULL)
 
 	dprintf(D_ALWAYS,"Create_Process succeeded, pid=%d\n",JobPid);
 
-	if (family_info->cgroup_active) {
-		this->cgroupActive = true;
-	}
 	condor_gettimestamp( job_start_time );
 
 	return 1;
@@ -781,7 +777,9 @@ OsProc::JobExit( void )
 {
 	int reason;	
 
-	dprintf( D_FULLDEBUG, "Inside OsProc::JobExit()\n" );
+	//dprintf( D_ZKM | D_BACKTRACE, "Inside OsProc::JobExit() taskid=%d %s\n",
+	//	taskid, m_finalTask?"final":"" );
+	dprintf( D_FULLDEBUG, "Inside OsProc::JobExit() taskid=%d%s\n", taskid, m_finalTask?" final":"" );
 
 	if( requested_exit == true ) {
 		if( starter->jic->hadHold() || starter->jic->hadRemove() ) {
@@ -813,8 +811,10 @@ OsProc::JobExit( void )
     set_priv ( old );
 
 #endif
-
-	return starter->jic->notifyJobExit( exit_status, reason, this );
+	if (m_finalTask) {
+		return starter->jic->notifyJobExit( exit_status, reason, this );
+	}
+	return true;
 }
 
 
@@ -1015,10 +1015,6 @@ OsProc::PublishUpdateAd( ClassAd* ad )
 			ad->Assign( ATTR_JOB_CORE_DUMPED, true );
 		} // should we put in ATTR_JOB_CORE_DUMPED = false if not?
 	}
-
-	if (cgroupActive) {
-		ad->Assign(ATTR_CGROUP_ENFORCED, true );
-	} 
 	return UserProc::PublishUpdateAd( ad );
 }
 
@@ -1187,6 +1183,39 @@ OsProc::SetupSingularitySsh() {
 #endif
 }
 
+#ifdef LINUX
+// Send condor_docker_enter the exit code of condor_nsenter, so that it can
+// exit with it, and so the condor_ssh_to_job command sees it.
+static void
+send_enter_exit_code(ReliSock *sock, int exit_code)
+{
+	if (sock == nullptr) {
+		return;
+	}
+	uint32_t code = htonl((uint32_t)exit_code);
+	ssize_t r = write(sock->get_file_desc(), &code, sizeof(code));
+	if (r != (ssize_t)sizeof(code)) {
+		dprintf(D_ALWAYS, "Failed to send exit code %d to condor_docker_enter: %s\n",
+			exit_code, strerror(errno));
+	}
+}
+
+// Log why we could not enter the container, and tell the
+// condor_ssh_to_job user, via the ssh session's stderr.
+static void
+report_enter_failure(int user_stderr, const std::string &msg)
+{
+	dprintf(D_ALWAYS, "condor_ssh_to_job cannot enter the container: %s\n", msg.c_str());
+	if (user_stderr >= 0) {
+		std::string line = "condor_ssh_to_job: cannot enter the container: " + msg + "\n";
+		ssize_t r = write(user_stderr, line.data(), line.size());
+		if (r < 0) {
+			dprintf(D_ALWAYS, "Failed to send error to condor_ssh_to_job user: %s\n", strerror(errno));
+		}
+	}
+}
+#endif
+
 int
 OsProc::AcceptSingSshClient(Stream *stream) {
 #ifdef LINUX
@@ -1206,6 +1235,19 @@ OsProc::AcceptSingSshClient(Stream *stream) {
         fds[0] = fdpass_recv(sns->get_file_desc());
         fds[1] = fdpass_recv(sns->get_file_desc());
         fds[2] = fdpass_recv(sns->get_file_desc());
+
+	if (fds[0] < 0 || fds[1] < 0 || fds[2] < 0) {
+		report_enter_failure(fds[2], "the condor_starter did not receive the ssh session's stdin, stdout and stderr");
+		send_enter_exit_code(sns, 1);
+		for (int fd: fds) {
+			if (fd >= 0) {
+				close(fd);
+			}
+		}
+		delete sns;
+		sns = nullptr;
+		return KEEP_STREAM;
+	}
 
 	// Read the length-prefixed command string from docker_enter.
 	// Length 0 means interactive shell; otherwise run the command.
@@ -1291,25 +1333,24 @@ OsProc::AcceptSingSshClient(Stream *stream) {
 	}
 
 	Env env;
-	std::string env_errors;
-	if (!starter->GetJobEnv(JobAd,&env, env_errors)) {
-		dprintf(D_ALWAYS, "Warning -- cannot put environment into singularity job: %s\n", env_errors.c_str());
-	}
+	std::string scratch_dir = starter->GetWorkingDir(WD::INNER);
 
 	std::string target_dir;
 	bool has_target = htcondor::Singularity::hasTargetDir(*JobAd, target_dir);
 
 	if (has_target) {
-		htcondor::Singularity::retargetEnvs(env, target_dir, "");
-		// nsenter itself uses _CONDOR_SCRATCH_DIR to decide where the
-		// home directory is, so leave this one behind, set to the
-		// old non-prefixed value
+		// nsenter rewrites the outside path to the inside one in the
+		// job's environment, and uses _CONDOR_SCRATCH_DIR as the
+		// directory to start the shell in.
 		//
 		// But if STARTER_NESTED_SCRATCH is true, we need to append /scratch
 		if (param_boolean("STARTER_NESTED_SCRATCH",false)) {
 			target_dir += "/scratch";
 		}
+		env.SetEnv("_CONDOR_SCRATCH_DIR_OUTSIDE_CONTAINER", scratch_dir);
 		env.SetEnv("_CONDOR_SCRATCH_DIR", target_dir);
+	} else {
+		env.SetEnv("_CONDOR_SCRATCH_DIR", scratch_dir);
 	}
 
 	if (!ssh_command.empty()) {
@@ -1332,10 +1373,19 @@ OsProc::AcceptSingSshClient(Stream *stream) {
 	OptionalCreateProcessArgs cpArgs(create_process_err_msg);
 	singExecPid = daemonCore->CreateProcessNew( bin_dir, args,
 		 cpArgs.priv(PRIV_ROOT)
-		.wantCommandPort(FALSE).wantUDPCommandPort(FALSE)
 		.env(&env).cwd(".").std(fds).reaperID(singReaperId)
 	);
 	dprintf(D_ALWAYS, "singularity enter_ns returned pid %d\n", singExecPid);
+
+	if (singExecPid == FALSE) {
+		std::string msg;
+		formatstr(msg, "the condor_starter failed to run %s: %s", bin_dir.c_str(),
+			create_process_err_msg.empty() ? "unknown error" : create_process_err_msg.c_str());
+		report_enter_failure(fds[2], msg);
+		send_enter_exit_code(sns, 1);
+		delete sns;
+		sns = nullptr;
+	}
 
 	// Close the ssh session fds in the starter; the child has inherited them.
 	// If we keep them open, sshd won't detect the command has finished.
@@ -1356,7 +1406,22 @@ OsProc::SingEnterReaper( int pid, int status ) {
 	dprintf(D_FULLDEBUG, "OsProc:singEnterReaper called with pid %d status = %d\n", pid, status);
 		
 	if (pid == singExecPid) {
+		// Pass condor_nsenter's exit code back to condor_ssh_to_job
+		int exit_code = 1;
+		if (WIFEXITED(status)) {
+			exit_code = WEXITSTATUS(status);
+		} else if (WIFSIGNALED(status)) {
+			exit_code = 128 + WTERMSIG(status);
+		}
+		if (exit_code != 0) {
+			dprintf(D_ALWAYS, "condor_nsenter (pid %d) for condor_ssh_to_job exited with %d\n",
+				pid, exit_code);
+		}
+#ifdef LINUX
+		send_enter_exit_code(sns, exit_code);
+#endif
 		delete sns;
+		sns = nullptr;
 		return false;
 	} else {
 		dprintf(D_ALWAYS, "OsProc::singEnterReaper called for unknown pid %d\n", pid);

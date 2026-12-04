@@ -286,6 +286,15 @@ BASIC COMMANDS
     overridden by specifying the **-batch-name** argument on the
     *condor_submit* command line.
 
+ :subcom-def:`batch_id` = <id>
+    Set the :ad-attr:`JobBatchId` for this submit. This is a unique
+    number represented as a string identifying a batch across jobs.
+
+    .. note::
+
+        This is intended for use by :tool:`condor_dagman` to represent
+        the root DAGMan job by its :ad-attr:`ClusterId`.
+
  :subcom-def:`getenv` = <<matchlist> | True | False>
     If **getenv** is set to
     :index:`copying current environment<single: copying current environment; environment variables>`\ ``True``,
@@ -457,6 +466,13 @@ BASIC COMMANDS
     **<file name> | <list of items>**] Places zero or more copies of
     the job in the queue based on lines from the submit file or from
     **<file name>**
+ queue
+    [**<int expr>** ] [**<list of varnames>** ] **from** 
+    **table** [ **(<table options>)** ] [**slice** ] **<file name> | <table contents>** Places zero or more copies of
+    the job in the queue based on lines from the submit file or from **<file name>**. Optional
+    **(<table options>)** in the table keyword control how the table is parsed.
+    When using the **table** keyword, by default the **<list of varnames>** will be taken from the
+    column headings on the first row of the table.
 
     The optional argument *<int expr>* specifies how many times to
     repeat the job submission for a given set of arguments. It may be an
@@ -493,25 +509,59 @@ BASIC COMMANDS
        with \|, then it will be executed as a script whatever the script
        writes to ``stdout`` will be the list of items.
 
+    -  *from* *table[(<table options>)]* **<file name> | <table contents>**
+       Lines from **<file name>** or **<table contents>** will be treated as
+       rows of the table and interpreted according to **<table options>**.
+
     The optional argument *<varname>* or *<list of varnames>* is the
     name or names of variables that will be set to the value of the
     current item when queuing the job. If no *<varname>* is specified
-    the variable ITEM will be used. Leading and trailing whitespace be
+    variables may be taken from the **table**.
+    If no **table** or the table does not provide varnames,
+    the variable ITEM will be used. Leading and trailing whitespace will be
     trimmed. The optional argument *<slice>* is a python style slice
     selecting only some of the items in the list of items. Negative step
     values are not supported.
 
-    A submit file may contain more than one
-    **queue** statement, and if
-    desired, any commands may be placed between subsequent
-    **queue** commands, such as
-    new **input**,
-    **output**, 
-    **error**,
-    **initialdir**, or
-    **arguments** commands.
-    This is handy when submitting multiple runs into one cluster with
-    one submit description file.
+    The **table** keyword allows finer control over how the lines of **<file name>**
+    or **<table contents>** are interpreted.  Table options are specified by adding parens
+    after the **table** keyword with table options within the parens. Options may be
+    a comma separated list of the following options.
+
+    - **standard** Columns are split on comma and space and whitespace is trimmed. Sets header=none and skip=0.
+
+    - **csv** Columns are split on comma only, then leading and trailing whitespace is trimmed.
+      Equivalent to ``comma_sep=true,trim=true,header=none,skip=0``
+
+    - **header=<number> | none** If not *none*, rows before **<number>** are skipped, and the
+      column headings at row **<number>** are treated as a **<list of varnames>**.  The column headings
+      must be valid for use as varnames and so may not contain any character other than letters, numbers
+      and ``_``.
+
+    - **skip=<count>** After reading the header row (if any), skip the indicated number of rows.
+      The remaining rows specify items for submit.
+
+    - **sep=<char>** Use only the character **<char>** as the column separator. **sep=,** is not allowed,
+      use **comma_sep=true** instead.
+
+    - **comma_sep=true** Use only comma as the column separator.
+
+    - **trim=true|false** When true, trim whitespace from columns.
+
+    Example using **QUEUE FROM TABLE**:
+
+    .. code-block:: text
+
+        ...
+        transfer_input_files = $(FILENAME)
+
+        # use FROM TABLE to read queue itemdata and vars with comma separated columns
+        # specifying the submit var names from the first row of the table
+        QUEUE FROM TABLE(header=0,comma_sep=true,trim=true) (
+            FILENAME                , ARGS
+            filename with spaces.dat, -process "$(FILENAME)"
+        )
+
 
  :subcom-def:`universe` = <vanilla | scheduler | local | grid | java | vm | parallel | docker | container>
     Specifies which HTCondor universe to use when running this job. The
@@ -1004,6 +1054,45 @@ FILE TRANSFER COMMANDS
         /path/to/output/00095/95.1/
         ...
 
+ :subcom-def:`organized_output_directory` = <dir>
+    When present, enables organized output and defines the base directory for
+    generating an :subcom:`output_directory` with a unique value for each job.
+    Causes :subcom:`organized_output` to default to true.  This directory is
+    combined with the pattern specified in :subcom:`organized_output_pattern`
+    or the default pattern set by the configuration variable :macro:`ORGANIZED_OUTPUT_PATTERN`
+    and used to set :subcom:`output_directory`.
+
+ :subcom-def:`organized_output_pattern` = <pattern>
+    When present, enables organized output and defines the pattern to give a
+    unique sub-directory name for each submission and/or each job.  This pattern
+    should use $() expansion of automatic submit variables such as $(JobId), $(ClusterId),
+    and $(ProcId); Or variables specified on the command line such as $(batch_name); Or
+    variables specified in the QUEUE statement such as $(Item).  After expansion, the pattern
+    must be a relative path that stays below the base directory; if it expands to a full
+    path or contains a ``..`` path component, the submit will fail with an error.
+
+ :subcom-def:`organized_output` = < true | false >
+    When present and true, enables organized output.  Organized output sets the
+    :subcom:`output_directory` to the combination of a base directory and a pattern
+    that gives a unique subdirectory for the output of each submission and/or each job
+    in the submission.  The base directory will be the current directory of submit
+    or the value of :subcom:`organized_output_directory`.  The per-job pattern will be the value
+    of :subcom:`organized_output_pattern` or a default given by the configuration variable
+    :macro:`ORGANIZED_OUTPUT_PATTERN`, which defaults to ``$(batch_name:$(ClusterId))/$(JobId)``.
+    For example, with the default pattern, submitting with ``organized_output = true`` and
+    ``batch_name = sweep`` would put the output of job 95.0 in the directory ``sweep/95.0/``,
+    while submitting without a batch name would use ``95/95.0/``.
+    If the pattern is empty in both locations, use of this submit command will generate an error message.
+
+    Jobs submitted by :tool:`condor_dagman` always have a batch name, so with the default
+    pattern the output of every node job in a DAG workflow will be placed together under
+    a single subdirectory named for the workflow.  Unless a batch name is given with the
+    **-batch-name** option of :tool:`condor_submit_dag`, DAGMan uses the name of the DAG
+    file followed by ``+`` and the DAGMan job's ClusterId.  For example, a node job with
+    job id 96.0 in the workflow ``diamond.dag`` run by DAGMan job 95.0 would put its output
+    in ``diamond.dag+95/96.0/``.  A :subcom:`batch_name` set in the node's own submit
+    description takes precedence over the one supplied by DAGMan.
+
  :subcom-def:`should_transfer_files` = <YES | NO | IF_NEEDED >
     The **should_transfer_files**
     setting is used to define if HTCondor should transfer files to and
@@ -1186,6 +1275,17 @@ FILE TRANSFER COMMANDS
     Note that (at present), you may not provide more than one set of
     credentials for ``s3://`` or ``gs://`` file transfer; this implies
     that all such URLs download from or upload to the same service.
+
+ :subcom-def:`transfer_common_input` = < file1,file2,file... >
+    As :subcom:`transfer_input_files`, except that the specified files or URLS
+    are common across more than one job.  See :ref:`common_file_transfer`.
+
+ :subcom-def:`require_common_files` = <True | False>
+    When ``True`` and the job uses :subcom:`transfer_common_input`, the job
+    will only match execution points that support common file transfer.
+    The default is the value of
+    configuration variable :macro:`SUBMIT_DEFAULT_REQUIRE_COMMON_FILES`,
+    which defaults to ``False``.
 
  :subcom-def:`public_input_files` = <file, file2>
     A list of files on the AP that HTCondor should use a pre-configured
@@ -1723,19 +1823,34 @@ COMMANDS FOR THE GRID
     For grid type **azure** jobs, the hardware configuration that the
     virtual machine instance is to run on.
 
+ :subcom-def:`batch_cpu_count` = <count>
+    Used for **batch** grid universe jobs.
+    Specifies the total number of cpus to request for the
+    PBS/LSF/SLURM job.
+
+ :subcom-def:`batch_cpus_per_node` = <count>
+    Used for **batch** grid universe jobs.
+    Specifies how many cpus on each machine to request for the
+    PBS/LSF/SLURM job.
+
  :subcom-def:`batch_extra_submit_args` = <command-line arguments>
     Used for **batch** grid universe jobs.
     Specifies additional command-line arguments to be given to the target
     batch system's job submission command.
 
+ :subcom-def:`batch_node_count` = <count>
+    Used for **batch** grid universe jobs.
+    Specifies the number of machines requested for the
+    PBS/LSF/SLURM job.
+
  :subcom-def:`batch_project` = <projectname>
     Used for **batch** grid universe jobs.
-    Specifies the name of the PBS/LSF/SGE/SLURM project, account, or
+    Specifies the name of the PBS/LSF/SLURM project, account, or
     allocation that should be charged for the resources used by the job.
 
  :subcom-def:`batch_queue` = <queuename>
     Used for **batch** grid universe jobs.
-    Specifies the name of the PBS/LSF/SGE/SLURM job queue into which the
+    Specifies the name of the PBS/LSF/SLURM job queue into which the
     job should be submitted. If not specified, the default queue is used.
     For a multi-cluster SLURM configuration, which cluster to use can be
     specified by supplying the name after an ``@`` symbol.
@@ -1745,7 +1860,13 @@ COMMANDS FOR THE GRID
  :subcom-def:`batch_runtime` = <seconds>
     Used for **batch** grid universe jobs.
     Specifies a limit in seconds on the execution time of the job.
-    This limit is enforced by the PBS/LSF/SGE/SLURM scheduler.
+    This limit is enforced by the PBS/LSF/SLURM scheduler.
+
+ :subcom-def:`batch_whole_nodes` = <True | False>
+    Used for **batch** grid universe jobs.
+    Specifies whether the PBS/LSF/SLURM job must run on machines
+    with no other jobs. The default is False (the job can share
+    machines with other jobs).
 
  :subcom-def:`cloud_label_names` = <name0,name1,name...>
     For grid type **gce** jobs, specifies the case of tag names that
@@ -1952,7 +2073,7 @@ COMMANDS FOR THE GRID
 
     For a **grid-type-string** of **batch**, the single parameter is the
     name of the local batch system, and will be one of ``pbs``, ``lsf``,
-    ``slurm``, or ``sge``.
+    or ``slurm``.
 
     For a **grid-type-string** of **condor**, the first parameter is the
     name of the remote *condor_schedd* daemon. The second parameter is
@@ -2667,6 +2788,13 @@ ADVANCED COMMANDS
    If **false** then the job may be matched to a machine where the job
    has no access to the networking.  This may allow the job to run in
    more places than it otherwise would. Default is true.
+
+ :subcom-def:`want_io_proxy` = <True | False>
+    When ``True``, the *condor_starter* runs an I/O proxy for the job, which
+    allows the job to use :tool:`condor_chirp` to access files on the access
+    point and to read and write the job ClassAd. Sets job ClassAd attribute
+    ``WantIOProxy``. The default is ``False``. See
+    :doc:`../users-manual/chirp`.
 
  :subcom-def:`run_as_owner` = <True | False>
     A boolean value that causes the job to be run under the login of the

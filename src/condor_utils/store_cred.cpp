@@ -757,6 +757,15 @@ UNIX_GET_CRED(const char *user, const char *domain, size_t & len)
 	dprintf(D_ALWAYS, "Unix get cred user %s domain %s\n", user, domain);
 	len = 0;
 
+	// The user name comes from the peer (CREDD_GET_PASSWD), so it must
+	// name a file directly in the credential directory.
+	if (!user || !user[0] || MATCH == strcmp(user, ".") || MATCH == strcmp(user, "..") ||
+		strchr(user, '/') || strchr(user, DIR_DELIM_CHAR))
+	{
+		dprintf(D_ALWAYS, "ERROR: got GET_CRED for invalid user name '%s'\n", user ? user : "");
+		return NULL;
+	}
+
 	auto_free_ptr cred_dir( param("SEC_CREDENTIAL_DIRECTORY") );
 	if(!cred_dir) {
 		dprintf(D_ALWAYS, "ERROR: got GET_CRED but SEC_CREDENTIAL_DIRECTORY not defined!\n");
@@ -874,7 +883,20 @@ char* getStoredPassword(const char *username, const char *domain)
 		dprintf(D_ALWAYS, "GOT UNIX GET CRED\n");
 		size_t len = 0;
 #if 1
-		return (char*)UNIX_GET_CRED(username, domain, len);
+		// Callers treat the result as a C string, but the file contents
+		// are not NUL-terminated; copy them into a terminated buffer.
+		unsigned char * buf = UNIX_GET_CRED(username, domain, len);
+		if ( ! buf) {
+			return NULL;
+		}
+		char * pw = (char *)malloc(len + 1);
+		if (pw) {
+			memcpy(pw, buf, len);
+			pw[len] = '\0';
+		}
+		SecureZeroMemory(buf, len);
+		free(buf);
+		return pw;
 #else
 		unsigned char * buf = UNIX_GET_CRED(username, domain, len);
 		if (buf) {
@@ -1346,7 +1368,7 @@ bail_out:
 }
 
 int
-cred_get_cred_handler(int /*i*/, Stream *s)
+cred_get_cred_handler(int /*i*/, Stream *s, const char *job_owner)
 {
 	char *client_user = NULL;
 	char *client_domain = NULL;
@@ -1427,6 +1449,18 @@ cred_get_cred_handler(int /*i*/, Stream *s)
 	client_user = strdup(sock->getOwner());
 	client_domain = strdup(sock->getDomain());
 	client_ipaddr = strdup(sock->peer_addr().to_sinful().c_str());
+
+	// The peer is only authorized as a daemon, which may be an untrusted
+	// EP (e.g. a glidein).  Only send the credential of the job's owner,
+	// never that of whatever user the peer names.
+	if (!job_owner || !*job_owner || strcmp(user, job_owner) != MATCH) {
+		dprintf(D_ALWAYS,
+			"WARNING - refusing to fetch cred for %s@%s requested by %s@%s at %s: "
+			"not the job owner (%s)\n",
+			user, domain, client_user, client_domain, client_ipaddr,
+			job_owner ? job_owner : "(none)");
+		goto bail_out;
+	}
 
 	// Now fetch the password from the secure store --
 	// If not LocalSystem, this step will fail.
