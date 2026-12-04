@@ -77,7 +77,11 @@ jobs:
       - name: ctests
         run: |
           $env:ASAN_OPTIONS = "log_path='$pwd/__build/asan.log':exit_code=0"
-          cd __build && ctest -C Debug -j 20 --output-on-failure --repeat-until-fail 1 -R "unit_test_macro_expand|job_foreach"
+          cd __build && ctest -C Debug -j 20 --output-on-failure --repeat-until-fail 1 -R "job_foreach_submit-(queueitemin-run|queueitemfrom-1Line-run|initialdir-run|filepartmacros-run)$"
+
+      - name: STDDIAG report
+        if: always()
+        run: python .github/workflows/scripts/stddiag_report.py
 
       - name: block upload until everything gone
         if: failure()

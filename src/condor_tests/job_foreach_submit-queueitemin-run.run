@@ -58,13 +58,62 @@ my $ExitedSuccess = sub {
     print "Job ran fine\n";
 };
 
+# STDDIAG (throwaway): run a python job that reports what its stdout handle is
+my $py = (split /\r?\n/, `where python`)[0];
+print "STDDIAG python for job: $py\n";
+my $diagpy = <<'PYEOF';
+import ctypes, os, sys
+from ctypes import wintypes
+k = ctypes.WinDLL('kernel32', use_last_error=True)
+nt = ctypes.WinDLL('ntdll')
+k.GetStdHandle.restype = wintypes.HANDLE
+item = sys.argv[1] if len(sys.argv) > 1 else '?'
+lines = []
+class OBI(ctypes.Structure):
+    _fields_ = [('Attributes', wintypes.ULONG), ('GrantedAccess', wintypes.ULONG), ('HandleCount', wintypes.ULONG),
+                ('PointerCount', wintypes.ULONG), ('Reserved', wintypes.ULONG * 10)]
+def describe(name, h):
+    H = wintypes.HANDLE(h)
+    t = k.GetFileType(H); e = ctypes.get_last_error()
+    obi = OBI(); st = nt.NtQueryObject(H, 0, ctypes.byref(obi), ctypes.sizeof(obi), None)
+    fl = wintypes.DWORD(); k.GetHandleInformation(H, ctypes.byref(fl))
+    sz = ctypes.c_longlong(-1); k.GetFileSizeEx(H, ctypes.byref(sz))
+    buf = ctypes.create_unicode_buffer(1024); r = k.GetFinalPathNameByHandleW(H, buf, 1024, 0)
+    lines.append('%s: h=%s type=%s(err %s) ntq=0x%x granted=0x%x hinfo=0x%x size=%s path=%s'
+                 % (name, h, t, e, st & 0xffffffff, obi.GrantedAccess, fl.value, sz.value, buf.value if r else '?(err %s)' % ctypes.get_last_error()))
+for name, n in (('in', -10), ('out', -11), ('err', -12)):
+    describe(name, k.GetStdHandle(n))
+h = k.GetStdHandle(-11)
+b = ('raw:%s\n' % item).encode(); n = wintypes.DWORD()
+ok = k.WriteFile(wintypes.HANDLE(h), b, len(b), ctypes.byref(n), None); e = ctypes.get_last_error()
+lines.append('WriteFile ok=%s n=%s err=%s' % (ok, n.value, e))
+try:
+    os.write(1, ('crt:%s\n' % item).encode()); lines.append('crt os.write ok')
+except OSError as ex:
+    lines.append('crt os.write FAIL errno=%s winerror=%s' % (ex.errno, getattr(ex, 'winerror', None)))
+try:
+    print(item, flush=True); lines.append('print ok')
+except Exception as ex:
+    lines.append('print FAIL %r' % (ex,))
+describe('out-after', h)
+lines.append('cwd=%s nenv=%d' % (os.getcwd(), len(os.environ)))
+os.makedirs(r'C:\stddiag', exist_ok=True)
+with open(r'C:\stddiag\py-%s-%d.txt' % (item, os.getpid()), 'w') as f:
+    f.write('\n'.join(lines) + '\n')
+PYEOF
+open(DP, ">x_stdout_diag.py") or die "can't write x_stdout_diag.py: $!\n";
+print DP $diagpy;
+close(DP);
+
 my $submitfile = "
-	executable = x_print-args.pl
+	executable = $py
+	transfer_executable = false
+	transfer_input_files = x_stdout_diag.py
 	should_transfer_files = yes
 	output = \$(ITEM)$mypid.out
 	when_to_transfer_output = ON_EXIT
 	log = $testname$mypid.log
-	Arguments = \$(ITEM)
+	Arguments = x_stdout_diag.py \$(ITEM)
 	queue ITEM in ($arglist)
 ";
 
