@@ -409,6 +409,26 @@ UserProc::getStdFile( std_file_type type,
 }
 
 #ifdef WIN32
+// STDDIAG (throwaway): report what a handle really is
+static void stddiag_handle(const char * who, int fd, HANDLE h, const char * file, int flags)
+{
+	typedef struct { ULONG Attributes; ACCESS_MASK GrantedAccess; ULONG HandleCount; ULONG PointerCount; ULONG Reserved[10]; } OBI;
+	typedef LONG (WINAPI *NtQueryObject_t)(HANDLE, int, PVOID, ULONG, PULONG);
+	static NtQueryObject_t ntqo = (NtQueryObject_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+	OBI obi; memset(&obi, 0, sizeof(obi));
+	LONG st = ntqo ? ntqo(h, 0, &obi, sizeof(obi), NULL) : -1;
+	DWORD hinfo = 0; GetHandleInformation(h, &hinfo);
+	DWORD type = GetFileType(h);
+	LARGE_INTEGER sz; sz.QuadPart = -1; GetFileSizeEx(h, &sz);
+	LARGE_INTEGER zero; zero.QuadPart = 0; LARGE_INTEGER pos; pos.QuadPart = -1;
+	SetFilePointerEx(h, zero, &pos, FILE_CURRENT);
+	dprintf(D_ALWAYS, "STDDIAG %s: fd=%d h=%p flags=0x%x ntq=0x%lx granted=0x%lx hinfo=0x%lx type=%lu size=%lld pos=%lld file=%s\n",
+		who, fd, h, flags, (unsigned long)st, (unsigned long)obi.GrantedAccess, (unsigned long)hinfo, (unsigned long)type,
+		(long long)sz.QuadPart, (long long)pos.QuadPart, file ? file : "");
+}
+#endif
+
+#ifdef WIN32
 // open a stdout/err file via the win32 api so we can open in actual append mode if needed.
 static int open_stdFile_win32(const char * file, int flags, bool inheritable, DWORD & err)
 {
@@ -533,6 +553,11 @@ UserProc::openStdFile( std_file_type type,
 		fd = safe_open_wrapper_follow( filename.c_str(), O_RDONLY | O_LARGEFILE );
 	}
 #endif // ! WIN32
+#ifdef WIN32
+	if (fd >= 0) {
+		stddiag_handle(log_header, fd, (HANDLE)_get_osfhandle(fd), filename.c_str(), is_output ? outputOpenFlags() : (O_RDONLY | O_LARGEFILE));
+	}
+#endif
 
 	if( fd < 0 ) {
 	#ifdef WIN32
